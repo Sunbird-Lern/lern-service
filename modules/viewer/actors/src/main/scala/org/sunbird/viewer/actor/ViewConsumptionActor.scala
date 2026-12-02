@@ -266,8 +266,8 @@ class ViewConsumptionActor @Inject() (
     val existing = readRow(key, ctx)
     if (existing != null && statusOf(existing) < 2) {
       val row = new util.HashMap[String, AnyRef](key)
-      // status is monotonic; an update never downgrades and never completes (that's viewEnd)
-      row.put("status", Integer.valueOf(math.max(1, statusOf(existing))))
+      // status only goes 0 -> 1 here; rewriting an existing 1 could overwrite a concurrent viewEnd's 2
+      if (statusOf(existing) == 0) row.put("status", Integer.valueOf(1))
       Option(request.get("progressDetails")).foreach(pd => row.put("progressdetails", mapper.writeValueAsString(pd)))
       row.put("last_access_time", ProjectUtil.getTimeStamp)
       row.put("last_updated_time", ProjectUtil.getTimeStamp)

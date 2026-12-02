@@ -3,6 +3,7 @@ package org.sunbird.common;
 import com.datastax.driver.core.RegularStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
+import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.querybuilder.Delete;
 import com.datastax.driver.core.querybuilder.QueryBuilder;
 import com.datastax.driver.core.querybuilder.Select.Where;
@@ -102,7 +103,7 @@ public final class CassandraUtil {
               .forEach(entry -> rowMap.put(entry.getKey(), row.getObject(entry.getValue())));
           responseList.add(rowMap);
         });
-    logger.info("Total rows fetched from cassandra: {}", responseList.size());
+    logger.debug("Total rows fetched from cassandra: {}", responseList.size());
     response.put(Constants.RESPONSE, responseList);
     return response;
   }
@@ -387,6 +388,32 @@ public final class CassandraUtil {
               where.and(QueryBuilder.eq(x.getKey(), x.getValue()));
             });
     return where;
+  }
+
+  // hand-written: QueryBuilder renders onlyIf + ifExists as two IF clauses; "IF EXISTS AND" is YCQL-only
+  public static SimpleStatement createConditionalUpdateQuery(
+      String keyspaceName,
+      String tableName,
+      Map<String, Object> primaryKey,
+      Map<String, Object> setValues,
+      Map<String, Map<String, Object>> mapAppends,
+      Map<String, Object> ifNotEquals) {
+    List<String> assignments = new ArrayList<>();
+    List<Object> values = new ArrayList<>();
+    setValues.forEach((column, value) -> { assignments.add(column + " = ?"); values.add(value); });
+    mapAppends.forEach((column, value) -> { assignments.add(column + " = " + column + " + ?"); values.add(value); });
+    if (assignments.isEmpty() || primaryKey.isEmpty()) {
+      throw new IllegalArgumentException("Conditional update needs at least one assignment and a primary key");
+    }
+    List<String> where = new ArrayList<>();
+    primaryKey.forEach((column, value) -> { where.add(column + " = ?"); values.add(value); });
+    StringBuilder condition = new StringBuilder("IF EXISTS");
+    ifNotEquals.forEach((column, value) -> { condition.append(" AND ").append(column).append(" != ?"); values.add(value); });
+    String query = "UPDATE " + keyspaceName + "." + tableName
+        + " SET " + String.join(", ", assignments)
+        + " WHERE " + String.join(" AND ", where)
+        + " " + condition;
+    return new SimpleStatement(query, values.toArray());
   }
 
   /**

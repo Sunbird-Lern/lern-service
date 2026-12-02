@@ -25,7 +25,7 @@ class HierarchyRelationsUtilTest extends AnyFlatSpec with Matchers with MockFact
     val l = new util.ArrayList[String](); ids.foreach(l.add); l
   }
 
-  // --- readFromDB TTL cache: repeat served from memory; empty NOT cached ---
+  // --- readFromDB TTL cache: repeat served from memory; empty cached only for optionalnodes/ancestors ---
 
   "getLeafNodes" should "hit the DB once and serve the repeat from cache" in {
     val ops = mock[CassandraOperation]
@@ -51,5 +51,53 @@ class HierarchyRelationsUtilTest extends AnyFlatSpec with Matchers with MockFact
     val col = "negativeCache-collection-unique-2"
     u.getLeafNodes(col, col, null) shouldBe empty
     u.getLeafNodes(col, col, null) should contain("leaf-X")
+  }
+
+  private def emptyResponse(): Response = {
+    val r = new Response(); r.put("response", new util.ArrayList[util.Map[String, AnyRef]]()); r
+  }
+
+  "getOptionalNodes" should "cache an empty result (most collections have no optional nodes)" in {
+    val ops = mock[CassandraOperation]
+    (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *).returns(emptyResponse()).once()
+    val u = HierarchyRelationsUtil(ops)
+    val col = "emptyOptional-collection-unique-3"
+    u.getOptionalNodes(col, col, null) shouldBe empty
+    u.getOptionalNodes(col, col, null) shouldBe empty
+  }
+
+  "getAncestors" should "cache an empty result" in {
+    val ops = mock[CassandraOperation]
+    (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *).returns(emptyResponse()).once()
+    val u = HierarchyRelationsUtil(ops)
+    val col = "emptyAncestors-collection-unique-4"
+    u.getAncestors(col, "leaf-1", null) shouldBe empty
+    u.getAncestors(col, "leaf-1", null) shouldBe empty
+  }
+
+  "getTrackableNodes" should "not cache an empty result (a republished Learning Path is picked up)" in {
+    val ops = mock[CassandraOperation]
+    (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *).returns(emptyResponse()).once()
+    (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *).returns(responseWith(nodeList("course-1"))).once()
+    val u = HierarchyRelationsUtil(ops)
+    val root = "emptyTrackable-root-unique-5"
+    u.getTrackableNodes(root, null) shouldBe empty
+    u.getTrackableNodes(root, null) shouldBe List("course-1")
+  }
+
+  "readFromDB" should "not cache a failed read, even for keys whose empty result is cached" in {
+    val ops = mock[CassandraOperation]
+    (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *).throws(new RuntimeException("db down")).once()
+    (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *).returns(responseWith(nodeList("leaf-opt"))).once()
+    val u = HierarchyRelationsUtil(ops)
+    val col = "failedOptional-collection-unique-6"
+    u.getOptionalNodes(col, col, null) shouldBe empty
+    u.getOptionalNodes(col, col, null) shouldBe List("leaf-opt")
   }
 }

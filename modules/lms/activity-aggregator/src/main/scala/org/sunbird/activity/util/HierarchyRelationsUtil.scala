@@ -25,19 +25,20 @@ class HierarchyRelationsUtil(cassandraOperation: CassandraOperation) {
   def readFromDB(key: String, requestContext: RequestContext): List[String] =
     HierarchyRelationsUtil.cached(key)(readFromDBUncached(key, requestContext))
 
-  private def readFromDBUncached(key: String, requestContext: RequestContext): List[String] = {
+  // Some(nodes) when the read succeeded (empty if the key has no data); None on a Redis or DB error
+  private def readFromDBUncached(key: String, requestContext: RequestContext): Option[List[String]] = {
     if (redisEnabled) {
       try {
         val nodes = redisCacheUtil.getList(key, hierarchyRelationsRedisIndex)
-        if (nodes.isEmpty) logger.info(requestContext, s"HierarchyRelationsUtil: No data found in Redis for key: $key")
-        nodes
+        if (nodes.isEmpty) logger.debug(requestContext, s"HierarchyRelationsUtil: No data found in Redis for key: $key")
+        Some(nodes)
       } catch {
         case ex: Exception =>
           logger.error(requestContext, s"HierarchyRelationsUtil: Error reading from Redis for key: $key", ex)
-          List.empty
+          None
       }
     } else {
-      logger.info(requestContext, s"HierarchyRelationsUtil.readFromDB: key: $key, keyspace: $keyspace, table: $tableName")
+      logger.debug(requestContext, s"HierarchyRelationsUtil.readFromDB: key: $key, keyspace: $keyspace, table: $tableName")
       try {
         val queryMap = new util.HashMap[String, AnyRef]()
         queryMap.put("relationship_key", key)
@@ -48,63 +49,63 @@ class HierarchyRelationsUtil(cassandraOperation: CassandraOperation) {
             val row = result.get(0)
             val nodeIds = row.get("node_ids")
             if (nodeIds != null) {
-              nodeIds.asInstanceOf[util.List[String]].asScala.toList
+              Some(nodeIds.asInstanceOf[util.List[String]].asScala.toList)
             } else {
-              logger.info(requestContext, s"HierarchyRelationsUtil: No node_ids found for key: $key")
-              List.empty
+              logger.debug(requestContext, s"HierarchyRelationsUtil: No node_ids found for key: $key")
+              Some(List.empty)
             }
           } else {
-            logger.info(requestContext, s"HierarchyRelationsUtil: No data found in DB for key: $key")
-            List.empty
+            logger.debug(requestContext, s"HierarchyRelationsUtil: No data found in DB for key: $key")
+            Some(List.empty)
           }
         } else {
           logger.info(requestContext, s"HierarchyRelationsUtil: Null response from DB for key: $key")
-          List.empty
+          None
         }
       } catch {
         case ex: Exception =>
           logger.error(requestContext, s"HierarchyRelationsUtil: Error reading from DB for key: $key", ex)
-          List.empty
+          None
       }
     }
   }
 
   def getLeafNodes(courseId: String, collectionId: String, requestContext: RequestContext): List[String] = {
     val key = s"$courseId:$collectionId:leafnodes"
-    logger.info(requestContext, s"HierarchyRelationsUtil: Getting leaf nodes for courseId: $courseId, collectionId: $collectionId")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Getting leaf nodes for courseId: $courseId, collectionId: $collectionId")
     val nodes = readFromDB(key, requestContext).distinct
-    logger.info(requestContext, s"HierarchyRelationsUtil: Retrieved ${nodes.size} distinct leaf nodes")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Retrieved ${nodes.size} distinct leaf nodes")
     nodes
   }
 
   def getOptionalNodes(courseId: String, collectionId: String, requestContext: RequestContext): List[String] = {
     val key = s"$courseId:$collectionId:optionalnodes"
-    logger.info(requestContext, s"HierarchyRelationsUtil: Getting optional nodes for courseId: $courseId, collectionId: $collectionId")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Getting optional nodes for courseId: $courseId, collectionId: $collectionId")
     val nodes = readFromDB(key, requestContext).distinct
-    logger.info(requestContext, s"HierarchyRelationsUtil: Retrieved ${nodes.size} distinct optional nodes")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Retrieved ${nodes.size} distinct optional nodes")
     nodes
   }
 
   def getAncestors(courseId: String, contentId: String, requestContext: RequestContext): List[String] = {
     val key = s"$courseId:$contentId:ancestors"
-    logger.info(requestContext, s"HierarchyRelationsUtil: Getting ancestors for courseId: $courseId, contentId: $contentId")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Getting ancestors for courseId: $courseId, contentId: $contentId")
     val ancestors = readFromDB(key, requestContext)
-    logger.info(requestContext, s"HierarchyRelationsUtil: Retrieved ${ancestors.size} ancestors")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Retrieved ${ancestors.size} ancestors")
     ancestors
   }
 
   def getTrackableNodes(rootId: String, requestContext: RequestContext): List[String] = {
     val key = s"$rootId:$rootId:trackablenodes"
-    logger.info(requestContext, s"HierarchyRelationsUtil: Getting trackable nodes for rootId: $rootId")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Getting trackable nodes for rootId: $rootId")
     readFromDB(key, requestContext)
   }
 
   def getRequiredLeafNodes(courseId: String, collectionId: String, requestContext: RequestContext): List[String] = {
-    logger.info(requestContext, s"HierarchyRelationsUtil: Getting required leaf nodes (excluding optional) for courseId: $courseId, collectionId: $collectionId")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Getting required leaf nodes (excluding optional) for courseId: $courseId, collectionId: $collectionId")
     val leafNodes = getLeafNodes(courseId, collectionId, requestContext)
     val optionalNodes = getOptionalNodes(courseId, collectionId, requestContext)
     val required = leafNodes.diff(optionalNodes)
-    logger.info(requestContext, s"HierarchyRelationsUtil: Required leaf nodes: ${required.size} (total: ${leafNodes.size}, optional: ${optionalNodes.size})")
+    logger.debug(requestContext, s"HierarchyRelationsUtil: Required leaf nodes: ${required.size} (total: ${leafNodes.size}, optional: ${optionalNodes.size})")
     required
   }
 }
@@ -116,16 +117,22 @@ object HierarchyRelationsUtil {
     Option(ProjectUtil.getConfigValue("hierarchy_relations_cache_ttl"))
       .filter(_.trim.nonEmpty).map(_.trim.toLong).getOrElse(300L) * 1000L
   private val cache = new java.util.concurrent.ConcurrentHashMap[String, (Long, List[String])]()
+  private[util] val MaxEntries = 100000
+  // an empty leafnodes or trackablenodes result must be re-read: it means "not yet published" or "not a Learning Path"
+  private def cachesEmpty(key: String): Boolean = key.endsWith(":optionalnodes") || key.endsWith(":ancestors")
 
-  private def cached(key: String)(load: => List[String]): List[String] = {
-    if (ttlMillis <= 0) return load
+  private def cached(key: String)(load: => Option[List[String]]): List[String] = {
+    if (ttlMillis <= 0) return load.getOrElse(List.empty)
     val now = System.currentTimeMillis()
     val hit = cache.get(key)
     if (hit != null && hit._1 > now) hit._2
     else {
       val v = load
-      if (v.nonEmpty) cache.put(key, (now + ttlMillis, v))
-      v
+      v.filter(nodes => nodes.nonEmpty || cachesEmpty(key)).foreach { nodes =>
+        if (cache.size() >= MaxEntries) cache.clear()
+        cache.put(key, (now + ttlMillis, nodes))
+      }
+      v.getOrElse(List.empty)
     }
   }
 }

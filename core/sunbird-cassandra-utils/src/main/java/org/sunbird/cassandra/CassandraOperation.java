@@ -677,6 +677,16 @@ public interface CassandraOperation {
       boolean ifExists,
       RequestContext requestContext);
 
+  /** Updates an existing row when each ifNotEquals column differs; maps are appended; true if applied. */
+  boolean updateRecordIf(
+      String keyspace,
+      String table,
+      Map<String, Object> primaryKey,
+      Map<String, Object> setValues,
+      Map<String, Map<String, Object>> mapAppends,
+      Map<String, Object> ifNotEquals,
+      RequestContext requestContext);
+
   /**
    * Retrieves records from a Cassandra table with a limit on the number of results.
    *

@@ -7,7 +7,7 @@ import org.sunbird.keys.JsonKey
 import org.sunbird.logging.LoggerUtil
 import org.sunbird.request.RequestContext
 import org.sunbird.viewer.competency.CompetencyService
-import org.sunbird.viewer.util.{LpMeta, LpPolicyUtil, ProgressionPolicy}
+import org.sunbird.viewer.util.{EnrolmentGuard, LpMeta, LpPolicyUtil, ProgressionPolicy}
 
 import java.util
 import scala.collection.JavaConverters._
@@ -67,14 +67,17 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
                                 trackable: List[String], ctx: RequestContext): Unit = {
     val pct = if (total <= 0) 100 else math.min(100, done * 100 / total)
     val rootStatus = if (allComplete) 2 else if (done > 0) 1 else 0
-    val select = new util.HashMap[String, AnyRef]() {{ put("userid", userId); put("courseid", rootId); put("batchid", batchId) }}
-    val update = new util.HashMap[String, AnyRef]() {{
+    if (EnrolmentGuard.skipsCompleted && currentStatus == 2) return
+    val select = new util.LinkedHashMap[String, AnyRef]() {{ put("userid", userId); put("courseid", rootId); put("batchid", batchId) }}
+    val update = new util.LinkedHashMap[String, AnyRef]() {{
       put("progress", Integer.valueOf(done)); put("completionpercentage", Integer.valueOf(pct)); put("status", Integer.valueOf(rootStatus))
       if (rootStatus == 2 && currentStatus != 2) put("completedon", new java.util.Date())
     }}
-    cassandraOperation.updateRecordV2(enrolKeyspace, enrolTable, select, update, true, ctx)
-    logger.info(ctx, s"viewer.lp: root progress | user=$userId root=$rootId done=$done/$total pct=$pct status=$rootStatus")
-    if (rootStatus == 2 && currentStatus != 2) {
+    val applied = cassandraOperation.updateRecordIf(enrolKeyspace, enrolTable, select, update,
+      EnrolmentGuard.NoAppends, EnrolmentGuard.condition, ctx)
+    logger.info(ctx, s"viewer.lp: root progress | user=$userId root=$rootId done=$done/$total pct=$pct status=$rootStatus applied=$applied")
+    // credit and certificate once: only the write that moved the root to 2
+    if (applied && rootStatus == 2 && currentStatus != 2) {
       val fw = meta.competencyFramework
       // the skills the programme itself declares, credited once on the completion transition.
       // Credit before issuing, so the certificate attests what the learner holds afterwards.
@@ -165,7 +168,7 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
       put("optional_nodes", optional.asJava)
       put("optionality_computed", java.lang.Boolean.TRUE)
     }}
-    cassandraOperation.updateRecordV2(enrolKeyspace, enrolTable, selectMap, updateMap, true, ctx)
+    cassandraOperation.updateRecordV2(enrolKeyspace, enrolTable, selectMap, updateMap, false, ctx)
   }
 
   /**
