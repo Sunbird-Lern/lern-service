@@ -39,12 +39,8 @@ class HttpEnrolDispatcher extends EnrolDispatcher {
   override def enrol(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
     val base = Option(ProjectUtil.getConfigValue("enrolment_service_base_url")).filter(_.nonEmpty).getOrElse("http://lern-service:9000")
     val body = s"""{"request":{"userId":"$userId","courseId":"$courseId","batchId":"$batchId"}}"""
-    val headers = new util.HashMap[String, String]() {{
-      put("Content-Type", "application/json")
-      Option(ProjectUtil.getConfigValue("viewer_system_auth_token")).filter(_.nonEmpty)
-        .foreach(t => put("x-authenticated-user-token", t))
-    }}
-    HttpClientUtil.post(base + "/v1/course/enroll", body, headers, ctx)
+    val headers = new util.HashMap[String, String]() {{ put("Content-Type", "application/json") }}
+    HttpClientUtil.post(base + "/private/v1/course/enroll", body, headers, ctx)
     logger.info(ctx, s"viewer.lp: enrol dispatched | user=$userId course=$courseId batch=$batchId mode=distributed")
   }
 }

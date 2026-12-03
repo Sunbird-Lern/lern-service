@@ -11,6 +11,9 @@ POST /v1/view/end                       @controllers.viewer.ViewController.viewE
 
 # Recompute roll-up (admin/ops) — mirrors legacy /v1/activity/agg, targets the aggregator
 POST /v1/view/agg                       @controllers.viewer.ViewAggregateController.agg(request: play.mvc.Http.Request)
+# Service-to-service from lern enrolment in distributed mode (userId in the body; /private bypasses token validation and is not gateway-routed)
+POST /private/v1/view/agg               @controllers.viewer.ViewAggregateController.privateAgg(request: play.mvc.Http.Request)
+POST /private/v1/view/enrol-hook        @controllers.viewer.ViewAggregateController.privateEnrolHook(request: play.mvc.Http.Request)
 
 # Read + summary APIs
 POST   /v1/view/read                    @controllers.viewer.ViewController.viewRead(request: play.mvc.Http.Request)
