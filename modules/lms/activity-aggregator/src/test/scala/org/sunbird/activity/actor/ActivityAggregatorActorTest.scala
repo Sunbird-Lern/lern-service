@@ -332,6 +332,44 @@ class ActivityAggregatorActorTest
   }
 
   // Helper methods
+  // no enrolment row, or one without `active` (created by an update): no progress write, no certificate
+  private def expectNoEnrolmentWrite(enrolments: Response): Unit = {
+    val cassandraOperation = mock[CassandraOperation]
+    val hierarchyRelationsUtil = mock[HierarchyRelationsUtil]
+    val deDupUtil = mock[DeDupUtil]
+    val contentSearchUtil = mock[ContentSearchUtil]
+    val certificateUtil = mock[CertificateUtil]
+    val probe = TestProbe()
+    (hierarchyRelationsUtil.getLeafNodes _).expects(*, *, *).returning(List("content1", "content2")).anyNumberOfTimes()
+    (hierarchyRelationsUtil.getOptionalNodes _).expects(*, *, *).returning(List.empty).anyNumberOfTimes()
+    (hierarchyRelationsUtil.getAncestors _).expects(*, *, *).returning(List("course456")).anyNumberOfTimes()
+    (deDupUtil.isUniqueEvent _).expects(*, *).returning(true).anyNumberOfTimes()
+    (deDupUtil.storeChecksum _).expects(*, *).returning(()).anyNumberOfTimes()
+    (contentSearchUtil.getCollectionStatus _).expects(*, *).returning("Live").anyNumberOfTimes()
+    (cassandraOperation.getRecordsByProperties(_: String, _: String, _: util.Map[String, Object], _: RequestContext))
+      .expects(*, "user_content_consumption", *, *).returning(createEmptyResponse()).anyNumberOfTimes()
+    (cassandraOperation.getRecordsByProperties(_: String, _: String, _: util.Map[String, Object], _: RequestContext))
+      .expects(*, "user_enrolments", *, *).returning(enrolments).atLeastOnce()
+    (cassandraOperation.batchUpdate(_: String, _: String, _: util.List[util.Map[String, util.Map[String, Object]]], _: RequestContext))
+      .expects(*, *, *, *).returning(new Response()).anyNumberOfTimes()
+    (cassandraOperation.batchUpdateWithPutAll(_: String, _: String, _: util.List[util.Map[String, util.Map[String, Object]]], _: RequestContext))
+      .expects(*, "user_activity_agg", *, *).returning(new Response()).anyNumberOfTimes()
+    // no updateRecordV2 / publishCertificateIssueEvent expectations -> either call fails the strict mocks
+    val actor = system.actorOf(Props(new TestableActivityAggregatorActor(cassandraOperation, hierarchyRelationsUtil, deDupUtil, contentSearchUtil, certificateUtil)))
+    probe.send(actor, createUpdateRequest(userId = "user123", courseId = "course456", batchId = "batch789", contents = createContentsList()))
+    probe.expectMsgType[Response](5.seconds)
+  }
+
+  it should "not write progress or issue a certificate when the learner has no enrolment row" in {
+    expectNoEnrolmentWrite(createEmptyResponse())
+  }
+
+  it should "not write progress to a row without active (created by an update, never enrolled)" in {
+    val enrolments = createEnrolmentResponse()
+    enrolments.get("response").asInstanceOf[util.List[util.Map[String, AnyRef]]].get(0).remove("active")
+    expectNoEnrolmentWrite(enrolments)
+  }
+
   private def createRequestContext(): RequestContext = {
     new RequestContext("channel", "pdataId", "env", "did", "sid", "pid", "pver", null)
   }
@@ -406,6 +444,7 @@ class ActivityAggregatorActorTest
     record.put("batchid", "batch789")
     record.put("status", Int.box(1))
     record.put("progress", Int.box(50))
+    record.put("active", java.lang.Boolean.TRUE)
     records.add(record)
     
     response.put("response", records)
