@@ -5,7 +5,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.sunbird.activity.util.CertificateUtil
 import org.sunbird.viewer.util.{LpMeta, LpPolicyUtil, NodeMeta}
-import org.sunbird.viewer.competency.CompetencyService
+import org.sunbird.viewer.competency.{CompetencyMeta, CompetencyService}
 import org.sunbird.cassandra.CassandraOperation
 import org.sunbird.request.RequestContext
 import org.sunbird.response.Response
@@ -216,5 +216,66 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
       .advance("uG", "lp", "bG", List("crsA"), Map(("crsA", "bG:crsA") -> 2), ancestorsOf, Set.empty, ctx)
 
     competency.credited.filter(_._4) shouldBe empty
+  }
+
+  /** Adaptive waiver inputs: crsB teaches s1, which the learner's profile already holds. */
+  private class AdaptiveCompetencyService(ops: CassandraOperation, assessed: Set[String]) extends CompetencyService(ops, "ks") {
+    val assessedCalls: ListBuffer[(String, List[String])] = ListBuffer.empty
+    override def onAssessed(userId: String, frameworkId: String, collectionId: String, batchId: String,
+                            questionSetIds: List[String], ctx: RequestContext): Unit = ()
+    override def meta(frameworkId: String, ctx: RequestContext): CompetencyMeta = CompetencyMeta.empty.copy(frameworkId = "fw", leaves = Set("s1"))
+    override def claimsOf(nodeIds: List[String], m: CompetencyMeta, ctx: RequestContext): Map[String, List[String]] = Map("crsB" -> List("s1"))
+    override def heldSkills(userId: String, ctx: RequestContext): Set[String] = Set("s1")
+    override def assessedSkills(userId: String, batchId: String, questionSetIds: List[String], ctx: RequestContext): Set[String] = {
+      assessedCalls += ((batchId, questionSetIds)); assessed
+    }
+  }
+
+  private def adaptiveOptional(assessed: Set[String], policy: String = "Adaptive",
+                               status: Map[(String, String), Int] = Map(("crsA", "bG:crsA") -> 2)): (Set[String], AdaptiveCompetencyService) = {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val competency = new AdaptiveCompetencyService(ops, assessed)
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    val optional = ListBuffer.empty[Set[String]]
+    (ops.updateRecordV2(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: Boolean, _: RequestContext))
+      .expects(*, *, *, *, *, *).onCall { (_: String, _: String, _: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], _: Boolean, _: RequestContext) =>
+        Option(upd.get("optional_nodes")).foreach(n => optional += n.asInstanceOf[util.Set[String]].asScala.toSet); new Response() }.anyNumberOfTimes()
+    (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *, *, *, *).returns(true).anyNumberOfTimes()
+    (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(LpMeta(policy, "fw", Map.empty[String, NodeMeta])).anyNumberOfTimes()
+    (lp.policyOf(_: LpMeta)).expects(*).returns(policy).anyNumberOfTimes()
+    (lp.isAssessmentCourse(_: String, _: LpMeta)).expects(*, *).onCall { (c: String, _: LpMeta) => c == "crsA" }.anyNumberOfTimes()
+    (lp.questionSetsOf(_: String, _: LpMeta)).expects(*, *).returns(List("qs1")).anyNumberOfTimes()
+    (lp.assessmentFlags(_: List[String], _: LpMeta)).expects(*, *).returns(Map("crsA" -> true, "crsB" -> false)).anyNumberOfTimes()
+
+    new LpProgressionEngine(ops, "ks", "user_enrolments", lp, new FakeDispatcher, mock[CertificateUtil], competency)
+      .advance("uG", "lp", "bG", trackable, status, ancestorsOf, Set.empty, ctx)
+    (optional.headOption.getOrElse(fail("optionality was not written")), competency)
+  }
+
+  "advance (Adaptive)" should "not waive on skills held from prior learning" in {
+    val (optional, competency) = adaptiveOptional(assessed = Set.empty)
+    optional shouldBe empty
+    competency.assessedCalls.toList shouldBe List(("bG", List("qs1")))
+  }
+
+  it should "waive a course whose skills the pre-assessment proved" in {
+    adaptiveOptional(assessed = Set("s1"))._1 shouldBe Set("crsB")
+  }
+
+  it should "not waive a course the learner completed before" in {
+    adaptiveOptional(assessed = Set.empty, status = Map(("crsA", "bG:crsA") -> 2, ("crsB", "standalone") -> 2))._1 shouldBe empty
+  }
+
+  "advance (PriorLearning)" should "waive a course the learner completed in another batch" in {
+    val (optional, competency) = adaptiveOptional(assessed = Set("s1"), policy = "PriorLearning", status = Map(("crsB", "standalone") -> 2))
+    optional shouldBe Set("crsB")
+    competency.assessedCalls shouldBe empty
+  }
+
+  it should "not waive on skills alone" in {
+    adaptiveOptional(assessed = Set("s1"), policy = "PriorLearning", status = Map.empty)._1 shouldBe empty
   }
 }

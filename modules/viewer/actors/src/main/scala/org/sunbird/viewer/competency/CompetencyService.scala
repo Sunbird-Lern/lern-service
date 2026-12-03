@@ -105,6 +105,13 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
   def heldSkills(userId: String, ctx: RequestContext): Set[String] =
     projector.held(userId, ctx).keySet
 
+  // skills an LP batch's own assessments proved; Adaptive waives on these, never on prior learning
+  def assessedSkills(userId: String, batchId: String, questionSetIds: List[String], ctx: RequestContext): Set[String] =
+    if (questionSetIds.isEmpty) Set.empty
+    else AttainmentRules.live(dao.evidenceOfUser(userId, ctx))
+      .filter(e => e.sourceType == SourceType.ASSESSMENT && e.batchId == batchId && questionSetIds.contains(e.sourceId))
+      .map(_.skillId).toSet
+
   def role(userId: String, ctx: RequestContext): Option[RoleAssignment] =
     dao.roleOf(userId, ctx)
 

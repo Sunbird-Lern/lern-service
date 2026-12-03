@@ -133,8 +133,7 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
     }
     val childBatchOf = (c: String) => batchId + ":" + c
     val courseComplete = (c: String) => status.get((c, childBatchOf(c))).contains(2)
-    // Only Adaptive defers optionality until the pre-assessment is taken (it needs the proven
-    // skills). PriorLearning waives already-completed courses and is not gated on it.
+    // Only Adaptive defers optionality until the pre-assessment is taken; it waives on that assessment alone.
     if (policy.equalsIgnoreCase("Adaptive") && preAssessment.exists(pa => !courseComplete(pa))) return true
 
     val fw = meta.competencyFramework
@@ -142,19 +141,20 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
       logger.warn(ctx, s"viewer.lp: Adaptive LP declares no competencyFramework; halting | user=$userId root=$rootId", null)
       return false
     }
-    // make sure the gating assessment is credited before the profile is read
-    if (fw.nonEmpty) preAssessment.foreach(pa => creditAssessment(userId, rootId, batchId, fw, pa, meta, ctx))
-
-    val cMeta = competencyService.meta(fw, ctx)
+    val adaptive = policy.equalsIgnoreCase("Adaptive")
+    // make sure the gating assessment is credited before its skills are read
+    if (adaptive) preAssessment.foreach(pa => creditAssessment(userId, rootId, batchId, fw, pa, meta, ctx))
     val held =
-      if (policy.equalsIgnoreCase("Adaptive")) competencyService.heldSkills(userId, ctx)
+      if (adaptive) competencyService.assessedSkills(userId, batchId, preAssessment.toList.flatMap(lpPolicyUtil.questionSetsOf(_, meta)), ctx)
       else Set.empty[String]
     val completedCourses = status.collect { case ((c, _), 2) => c }.toSet
     val priorCompleted =
       if (policy.equalsIgnoreCase("PriorLearning")) trackable.filter(completedCourses.contains).toSet
       else Set.empty[String]
     val assessmentCourses = lpPolicyUtil.assessmentFlags(trackable, meta).collect { case (c, true) => c }.toSet
-    val skillsByCourse = competencyService.claimsOf(trackable, cMeta, ctx)
+    val skillsByCourse =
+      if (adaptive) competencyService.claimsOf(trackable, competencyService.meta(fw, ctx), ctx)
+      else Map.empty[String, List[String]]
     logger.info(ctx, s"viewer.lp: optionality computing($policy) preAssess=${preAssessment.getOrElse("-")} " +
       s"held=${held.size} priorDone=${priorCompleted.size} | user=$userId root=$rootId")
     writeOptionalNodes(userId, rootId, batchId,

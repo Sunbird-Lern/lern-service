@@ -125,15 +125,24 @@ class ProgressionPolicySpec extends AnyFlatSpec with Matchers {
     opt shouldBe Set("CRS-B")
   }
 
-  it should "recognise a skill however it was acquired, not only the identical course retaken" in {
-    // neonatal-resuscitation came from an imported credential, never from this course
+  it should "not waive on held skills under PriorLearning, only on prior completion" in {
     ProgressionPolicy.computeOptionalNodes(
       policy = "PriorLearning",
       courses = List("CRS-B"),
       skillsByCourse = Map("CRS-B" -> List("neonatal-resuscitation")),
       assessmentCourses = Set.empty,
       held = Set("neonatal-resuscitation"),
-      priorCompleted = Set.empty) shouldBe Set("CRS-B")
+      priorCompleted = Set.empty) shouldBe empty
+  }
+
+  it should "not waive a prior-completed course under Adaptive" in {
+    ProgressionPolicy.computeOptionalNodes(
+      policy = "Adaptive",
+      courses = List("CRS-B"),
+      skillsByCourse = Map.empty,
+      assessmentCourses = Set.empty,
+      held = Set.empty,
+      priorCompleted = Set("CRS-B")) shouldBe empty
   }
 
   it should "never waive an assessment course even if prior-completed" in {

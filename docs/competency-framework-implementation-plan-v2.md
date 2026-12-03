@@ -115,12 +115,12 @@ full marks, both end with exactly one `user_skill` row; a partially correct skil
 
 | File | Change |
 |---|---|
-| `util/ProgressionPolicy.scala` | `computeOptionalNodes` takes `claimsByCourse: Map[String, List[String]]` and `held: Set[String]`. The predicate becomes `claims.nonEmpty && claims.forall(held.contains)`. The `required > 0` guard goes with the levels |
-| `engine/LpProgressionEngine.scala` | Six call sites. Lines 88–101 and 135–148: `heldLevels` becomes `heldSkills`, `claimIndexes` becomes `claimsOf`. The Adaptive-with-no-framework halt at line 129 stays |
+| `util/ProgressionPolicy.scala` | `computeOptionalNodes` takes `claimsByCourse: Map[String, List[String]]` and `held: Set[String]`, the skills the entry assessment proved. Adaptive: `claims.nonEmpty && claims.forall(held.contains)`. PriorLearning: the course was completed before. The `required > 0` guard goes with the levels |
+| `engine/LpProgressionEngine.scala` | Six call sites. Lines 88–101 and 135–148: `heldLevels` becomes `assessedSkills` (this batch's entry-assessment evidence), `claimIndexes` becomes `claimsOf`. The Adaptive-with-no-framework halt at line 129 stays |
 | `util/ProgressionPolicySpec.scala` | Rewrite the waiver cases as set-subset. Add the case the design leans on: a course teaching three leaves with two held is **not** waived |
 
-**Done when** a course is waived only if every leaf it teaches is held, and an assessment course is
-never waived.
+**Done when** an Adaptive course is waived only if the entry assessment proved every leaf it teaches,
+a PriorLearning course only if it was completed before, and an assessment course is never waived.
 
 ## Phase 5 · Roles, gap and recommendation
 
@@ -192,6 +192,6 @@ Phases 3 and 6 are the two that need a full sprint each. Phases 4 and 7 are days
 |---|---|
 | Unit | `AttainmentRules`, `GapCalculator` and `ProgressionPolicy` stay pure and cover every rule that could be argued about — full marks, union across attempts, set difference, set-subset waiving |
 | Parse | `CompetencyFrameworkUtilParseSpec` against real `/competency-framework/v3/read` and `/v3/search` payloads, including a four-tier tree and an uneven branch |
-| Integration | One learner through the ICU induction path in the design: 8 required skills, 1 imported, 2 courses waived, 1 not waived, readiness 13% → 100% |
+| Integration | One learner through the ICU induction path in the design: 8 required skills, 1 imported, 1 course waived on the entry assessment, the imported skill not waiving its course, 1 not waived, readiness 13% → 100% |
 | Idempotency | Replay the same completion and the same aggregate event; the row count must not move |
 | Rebuild | Truncate `user_skill`, run `reproject`, and diff against the pre-truncation state |

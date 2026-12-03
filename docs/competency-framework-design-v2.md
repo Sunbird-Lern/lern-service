@@ -146,8 +146,9 @@ still drives the catalogue. Role terms reuse the `gradeLevel` codes, so a learne
 already carries `gradeLevel = grade-6` needs no new data entry.
 
 Role `grade-6` requires all eleven leaves above. Role `grade-7` requires that same set, plus
-`fr-multiply`, `eq-two-step`, `ra-proportion` and `me-volume`. A child arriving in Grade 7 with the
-Grade 6 skills held has them waived rather than retaught — the grade spiral as set containment.
+`fr-multiply`, `eq-two-step`, `ra-proportion` and `me-volume`. A child arriving in Grade 7 skips the Grade 6 courses rather than
+retaking them — under `Adaptive` by proving those skills in the entry assessment, under `PriorLearning`
+by having completed those courses — the grade spiral as set containment.
 
 ### Software skills platform
 
@@ -301,12 +302,16 @@ Set arithmetic on two lists of codes. There is no level comparison and no critic
 
 ### Waiving
 
-A course is waived when `course.skill ⊆ held`. A course with no `skill` is waivable only on prior
-completion. Under `PriorLearning` a skill counts however it was acquired — a different course, or a
-credential imported from another platform.
+Each policy waives on one thing only.
 
-Tagging at leaf granularity makes waiving stricter, not looser. A course teaching three leaves is
-waived only when all three are held, so a learner who missed one of them still takes it.
+- `Adaptive` waives a course when `course.skill ⊆ proven`, where `proven` is the skills this Learning
+  Path's own entry assessment proved for this batch. Skills held from anywhere else — another course,
+  an imported credential — do not waive. A course with no `skill` is never waived.
+- `PriorLearning` waives a course the learner has already completed, in any batch. Skills play no part.
+- `Strict` waives nothing.
+
+Tagging at leaf granularity makes Adaptive waiving stricter, not looser. A course teaching three leaves is
+waived only when all three are proven, so a learner who missed one of them still takes it.
 
 ### Worked example — an ICU induction path
 
@@ -332,15 +337,17 @@ an NRP provider card registered as `EXTERNAL` evidence with its issuer recorded.
 |---|---|---|---|
 | Enrol | `POST /v1/course/enroll {Asha, do_ICU_Nurse_Induction, B}` | LP enrolment, child batches, optionality deferred → opens the entry assessment | unchanged |
 | Entry assessment | `assessment/submit` | Per-skill full-marks check: `hand-hygiene` 4/4 · `ppe-use` 3/3 · `patient-counselling` 3/3 · `sterile-field` 3 of 4 · `dosage-calculation` 2 of 5 · `hmis-reporting` 1 of 3. Three evidence rows appended | + `hand-hygiene`, `ppe-use`, `patient-counselling` |
-| — | — | Waiving: *Neonatal Resuscitation Basics* `{neonatal-resuscitation} ⊆ held` → **waived**. *Communicating with Patients and Families* `{patient-counselling} ⊆ held` → **waived**. *Infection Prevention* `{hand-hygiene, ppe-use, sterile-field} ⊄ held` → **required**. Level 2 opens with both courses | unchanged |
+| — | — | Waiving against the entry assessment only: *Communicating with Patients and Families* `{patient-counselling} ⊆ proven` → **waived**. *Infection Prevention* `{hand-hygiene, ppe-use, sterile-field} ⊄ proven` → **required**. *Neonatal Resuscitation Basics* `{neonatal-resuscitation} ⊄ proven` → **required**: the imported card is held, but it is not evidence from this path's assessment. Level 2 opens with both courses | unchanged |
 | Complete Safe Medication Practice | `view/*` on its leaves | Course certificate; `COURSE` evidence for both its skills | + `dosage-calculation`, `iv-administration` |
 | Complete Infection Prevention | `view/*` | `COURSE` evidence for all three of its skills | + `sterile-field` |
+| Complete Neonatal Resuscitation Basics | `view/*` | `COURSE` evidence for its skill | unchanged (already held) |
 | Outcome assessment | `assessment/submit` | `hmis-reporting` 3/3 → evidence appended | + `hmis-reporting` |
 | LP completes | — | LP certificate naming the eight skills; one skill badge per skill held | — |
 
-**Readiness after: 100%.** Two of four courses were waived, for two different reasons — one because
-Asha proved the skill in the entry assessment, one on the strength of a card issued outside the
-platform. A third was not waived, because she got one of its three skills wrong.
+**Readiness after: 100%.** One of four courses was waived, because Asha proved its skill in the entry
+assessment. Infection Prevention was not waived, because she got one of its three skills wrong. Neonatal
+Resuscitation was not waived either: under `Adaptive` her imported card counts towards readiness but
+not towards waiving. Waiving a course she had already completed elsewhere is what `PriorLearning` is for.
 
 Her profile is then set against the role she is targeting:
 
@@ -370,7 +377,7 @@ pick courses from the catalogue.
 | Levels | Authored and ordered | Flat, or ordered by the learner |
 | `targetRole` | Set by the author | Inherited from the learner's target role, or none |
 | `skill` | Authored | Union of the chosen courses' skills |
-| `policy` | `Strict` · `Adaptive` · `PriorLearning` | `PriorLearning` — waives what is already held |
+| `policy` | `Strict` · `Adaptive` · `PriorLearning` | `PriorLearning` — waives courses already completed |
 | Batch | Authored, per cohort | Implicit, personal |
 | Course certificates | Issue | Issue |
 | Skill badges | Issue | Issue |
@@ -514,7 +521,7 @@ most of it gets smaller.
 | `competency/CompetencyProjector.scala` | Drop the expiry index write and the status transitions |
 | `competency/CompetencyDao.scala` | Three tables instead of five |
 | `competency/CompetencyService.scala` | Drop the expiry sweep entry point |
-| `viewer/util/ProgressionPolicy.scala` | `computeOptionalNodes` takes a held-skill set, not a level map. The waiver becomes `course.skills ⊆ held` |
+| `viewer/util/ProgressionPolicy.scala` | `computeOptionalNodes` takes the skills the entry assessment proved, not a level map. The Adaptive waiver becomes `course.skills ⊆ proven`; PriorLearning waives previously completed courses |
 | `viewer/service/conf/routes` | Delete `/private/v1/competency/expiry/sweep`. Rename the passbook, gap, recommend and position routes |
 | `actors/src/main/resources/competency.cql` | Replace `user_competency_evidence`, `user_competency`, `user_competency_position` with the three tables above. Delete `competency_expiry_index` and `competency_requirement`. Keep both `user_enrolments` ALTERs |
 | Content schema | `competencies: [{code, level}]` becomes the skill field (`skill: array<text>`). `competencyFramework` unchanged. `competencyCodes` was never built, so nothing to remove |
@@ -531,7 +538,7 @@ column.
 | **1 · Vocabulary** | `CompetencyFramework` object and its categories, skills last; the skill field and `competencyFramework` on the content schema; one framework authored and published | Tagging, and competency-based search, with no learner-side change | Knowlg: the `CompetencyFramework` schema plus content fields. lern-service: none |
 | **2 · Spec engine** | `validate`, `plan`, `apply` as a CLI against the public APIs; the workbook and YAML front-ends | Framework creation stops being a hand-written script | Small |
 | **3 · Ledger and profile** | `user_skill_evidence` and `user_role`, `AttainmentRules`, ledger, projector, `profile/read`, `reproject`; completion and assessment evidence wired into the progression engine | The skill profile exists | The bulk of the work |
-| **4 · Skill-aware waiving** | The waiver predicate reads held skills | Adaptive paths honour evidence the platform did not produce | Small — one predicate |
+| **4 · Skill-aware waiving** | The Adaptive waiver reads the skills the entry assessment proved | Adaptive paths skip what the learner has just demonstrated | Small — one predicate |
 | **5 · Roles, gap, recommendation** | `role` terms, `GapCalculator`, `gap/read`, `recommend`, the coverage report at publish | Readiness, and a derived answer to "what next" | Medium |
 | **6 · Private LPs** | Learner-curated paths, seeded from the recommendation | The loop closes without an author in it | Medium |
 | **7 · Portability** | `evidence/import`, `evidence/revoke`, skill badges, the `skills` block on certificate templates | Recognition of prior learning; portable credentials | lern-service plus certificate service |
