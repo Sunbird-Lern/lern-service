@@ -105,13 +105,15 @@ public class CassandraUtilTest {
     set.put("status", 2);
     Map<String, Map<String, Object>> appends = new LinkedHashMap<>();
     appends.put("contentstatus", Collections.singletonMap("leaf-b", 2));
+    Map<String, Object> guard = new LinkedHashMap<>();
+    guard.put("status", 2);
+    guard.put("active", null);
     SimpleStatement stmt =
-        CassandraUtil.createConditionalUpdateQuery(
-            "ks", "user_enrolments", pk, set, appends, Collections.singletonMap("status", 2));
+        CassandraUtil.createConditionalUpdateQuery("ks", "user_enrolments", pk, set, appends, guard);
 
     assertEquals(
         "UPDATE ks.user_enrolments SET status = ?, contentstatus = contentstatus + ? "
-            + "WHERE userid = ? AND courseid = ? IF EXISTS AND status != ?",
+            + "WHERE userid = ? AND courseid = ? IF status != ? AND active != null",
         stmt.getQueryString());
     assertEquals(5, stmt.valuesCount());
     assertEquals(

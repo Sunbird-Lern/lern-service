@@ -390,7 +390,7 @@ public final class CassandraUtil {
     return where;
   }
 
-  // hand-written: QueryBuilder renders onlyIf + ifExists as two IF clauses; "IF EXISTS AND" is YCQL-only
+  // Cassandra rejects IF EXISTS with other conditions, so a null value renders "col != null" as the existence check
   public static SimpleStatement createConditionalUpdateQuery(
       String keyspaceName,
       String tableName,
@@ -407,12 +407,19 @@ public final class CassandraUtil {
     }
     List<String> where = new ArrayList<>();
     primaryKey.forEach((column, value) -> { where.add(column + " = ?"); values.add(value); });
-    StringBuilder condition = new StringBuilder("IF EXISTS");
-    ifNotEquals.forEach((column, value) -> { condition.append(" AND ").append(column).append(" != ?"); values.add(value); });
+    List<String> conditions = new ArrayList<>();
+    ifNotEquals.forEach((column, value) -> {
+      if (value == null) {
+        conditions.add(column + " != null");
+      } else {
+        conditions.add(column + " != ?");
+        values.add(value);
+      }
+    });
     String query = "UPDATE " + keyspaceName + "." + tableName
         + " SET " + String.join(", ", assignments)
         + " WHERE " + String.join(" AND ", where)
-        + " " + condition;
+        + (conditions.isEmpty() ? " IF EXISTS" : " IF " + String.join(" AND ", conditions));
     return new SimpleStatement(query, values.toArray());
   }
 
