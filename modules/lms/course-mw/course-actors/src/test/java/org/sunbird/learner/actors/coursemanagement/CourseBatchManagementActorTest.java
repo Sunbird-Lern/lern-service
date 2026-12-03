@@ -6,6 +6,7 @@ import org.apache.pekko.actor.ActorRef;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.actor.Props;
 import org.apache.pekko.testkit.javadsl.TestKit;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -78,6 +79,11 @@ public class CourseBatchManagementActorTest {
         Mockito.any(), Mockito.any());
 
     PowerMockito.mockStatic(ContentUtil.class);
+  }
+
+  @After
+  public void tearDown() {
+    TestKit.shutdownActorSystem(system);
   }
 
   private String calculateDate(int dayOffset) {
