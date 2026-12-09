@@ -122,11 +122,13 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
    * measured against nothing. A role the learner already holds is kept even if it has since been
    * retired, so changing only the targets never fails on the current role.
    */
-  def updateRole(a: RoleAssignment, ctx: RequestContext): Unit = {
-    val held = dao.roleOf(a.userId, ctx).filter(_.frameworkId == a.frameworkId)
+  def updateRole(a: RoleAssignment, ctx: RequestContext, changedBy: Option[String] = None): Unit = {
+    val existing = dao.roleOf(a.userId, ctx)
+    val held = existing.filter(_.frameworkId == a.frameworkId)
       .map(e => e.currentRole.toSet ++ e.targetRoles).getOrElse(Set.empty)
     requireLive(a.frameworkId, a.currentRole.toSet ++ a.targetRoles -- held, ctx)
     dao.upsertRole(a, ctx)
+    recordAssignment(existing, a, changedBy, ctx)
     logger.info(ctx, s"competency.role: set | user=${a.userId} current=${a.currentRole.getOrElse("-")} " +
       s"targets=[${a.targetRoles.mkString(",")}] source=${a.source}")
   }
@@ -143,7 +145,7 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
    * requirements nobody authored.
    */
   def assignRole(userId: String, frameworkId: String, role: String,
-                 ctx: RequestContext): RoleAssignment = {
+                 ctx: RequestContext, changedBy: Option[String] = None): RoleAssignment = {
     requireLive(frameworkId, Set(role), ctx)
 
     val existing = dao.roleOf(userId, ctx)
@@ -156,6 +158,7 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
       source = RoleSource.HRMS,
       assignedOn = System.currentTimeMillis())
     dao.upsertRole(next, ctx)
+    recordAssignment(existing, next, changedBy, ctx)
     logger.info(ctx, s"competency.role: assigned | user=$userId framework=$frameworkId role=$role")
     next
   }
@@ -173,6 +176,25 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
           s"No such live role in $frameworkId: ${unknown.toList.sorted.mkString(", ")}. " +
             s"Live roles: ${live.toList.sorted.mkString(", ")}")
     }
+
+  // a history write never fails the change it records
+  private def recordAssignment(before: Option[RoleAssignment], a: RoleAssignment, changedBy: Option[String],
+                               ctx: RequestContext): Unit = {
+    val unchanged = before.exists(e => e.frameworkId == a.frameworkId && e.currentRole == a.currentRole &&
+      e.targetRoles == a.targetRoles && e.source == a.source)
+    if (!unchanged) {
+      val at = CompetencyDao.nextChangeTime()
+      try dao.insertRoleAssignmentChange(RoleAssignmentChange(a.userId, CompetencyDao.changeId(at), a.frameworkId,
+        a.currentRole, a.targetRoles, a.source, changedBy, at), ctx)
+      catch {
+        case e: Exception => logger.error(ctx, s"competency.role: history write failed | user=${a.userId}", e)
+      }
+    }
+  }
+
+  /** A learner's role changes, newest first. */
+  def roleAssignmentHistory(userId: String, ctx: RequestContext): List[RoleAssignmentChange] =
+    dao.roleAssignmentHistory(userId, ctx)
 
   /**
    * Gap against one role, RETIRED roles included. None when the role cannot be measured - it does
@@ -282,7 +304,8 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
           name = rows.head.roleName,
           skills = rows.map(_.skillId).toSet,
           status = rows.head.status,
-          version = rows.map(_.version).max)
+          version = rows.map(_.version).max,
+          updatedOn = rows.map(_.updatedOn).max)
       }.sortBy(_.roleId)
 
   /**
@@ -318,9 +341,14 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
     val retired = existing.exists(_.status == RoleStatus.RETIRED)
     val status = if (retired && !reactivate) RoleStatus.RETIRED else RoleStatus.LIVE
 
+    val addedOn = existing.map(r => r.skillId -> r.addedOn).toMap
+    val changed = d.added.nonEmpty || d.removed.nonEmpty || existing.exists(_.roleName != name) ||
+      (retired && status == RoleStatus.LIVE)
+    // a new role always counts as changed, so existing is non-empty on the else branch
+    val updatedOn = if (changed) System.currentTimeMillis() else existing.map(_.updatedOn).max
     // Unchanged rows are rewritten too, so a rename or a reactivation reaches every row of the role.
     dao.writeRoleSkills((d.added ++ d.unchanged).toList.map(sk =>
-      RoleSkillRow(frameworkId, role.roleId, sk, name, status, version, 0L)), ctx)
+      RoleSkillRow(frameworkId, role.roleId, sk, name, status, version, addedOn.getOrElse(sk, 0L), updatedOn)), ctx)
     dao.deleteRoleSkills(frameworkId, role.roleId, d.removed, ctx)
 
     if (d.rejected.nonEmpty)
@@ -339,7 +367,10 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
    */
   def roleRetire(frameworkId: String, roleId: String, ctx: RequestContext): RoleDiff = {
     val rows = dao.roleRowsOf(frameworkId, ctx).filter(_.roleId == roleId)
-    dao.writeRoleSkills(rows.map(_.copy(status = RoleStatus.RETIRED)), ctx)
+    val now = System.currentTimeMillis()
+    val firstRetire = rows.exists(_.status != RoleStatus.RETIRED)
+    dao.writeRoleSkills(rows.map(r =>
+      r.copy(status = RoleStatus.RETIRED, updatedOn = if (firstRetire) now else r.updatedOn)), ctx)
     invalidate(frameworkId, ctx)
     RoleDiff(roleId, Set.empty, Set.empty, rows.map(_.skillId).toSet, Set.empty, retired = rows.nonEmpty)
   }

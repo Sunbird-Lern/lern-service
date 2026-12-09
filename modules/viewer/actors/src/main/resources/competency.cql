@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS sunbird_courses.role_skill (
     status       text,          // LIVE | RETIRED - roles are retired, never deleted
     version      int,           // counts edits to the requirement set; not a pin
     added_on     timestamp,
+    updated_on   timestamp,     // when the role last changed; identical on every row of a role
     PRIMARY KEY (framework_id, roleid, skillid)
 );
 
@@ -98,3 +99,16 @@ CREATE TABLE IF NOT EXISTS sunbird_courses.user_role (
     assigned_on   timestamp,
     PRIMARY KEY (userid)
 );
+
+// Append-only log of user_role writes; one row per write that changed the assignment.
+CREATE TABLE IF NOT EXISTS sunbird_courses.user_role_history (
+    userid        text,
+    changeid      text,           // "<zero-padded millis>:<uuid>", orders a learner's changes by time
+    framework_id  text,
+    assigned_role text,
+    target_roles  set<text>,
+    source        text,           // HRMS | PROFILE | SELF
+    changed_by    text,           // caller's user id from the token; null for /private HRMS calls
+    changed_on    timestamp,
+    PRIMARY KEY ((userid), changeid)
+) WITH CLUSTERING ORDER BY (changeid DESC);

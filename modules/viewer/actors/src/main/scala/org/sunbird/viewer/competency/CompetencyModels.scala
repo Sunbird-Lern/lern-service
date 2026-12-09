@@ -138,11 +138,12 @@ case class RoleIndex(skills: Map[String, Set[String]], retired: Set[String]) {
 
 /** One authored requirement row: role X requires leaf skill Y, in framework Z. */
 case class RoleSkillRow(frameworkId: String, roleId: String, skillId: String,
-                        roleName: String, status: String, version: Int, addedOn: Long)
+                        roleName: String, status: String, version: Int, addedOn: Long,
+                        updatedOn: Long = 0L)
 
 /** A role as authored: its identity plus the full set of leaf skills it requires. */
 case class RoleDefinition(roleId: String, name: String, skills: Set[String],
-                          status: String = RoleStatus.LIVE, version: Int = 1)
+                          status: String = RoleStatus.LIVE, version: Int = 1, updatedOn: Long = 0L)
 
 /**
  * What an upsert or import changed for one role.
@@ -168,3 +169,8 @@ object RoleStatus {
   val LIVE = "LIVE"
   val RETIRED = "RETIRED"
 }
+
+/** One recorded change to a learner's user_role row. */
+case class RoleAssignmentChange(userId: String, changeId: String, frameworkId: String,
+                                assignedRole: Option[String], targetRoles: Set[String], source: String,
+                                changedBy: Option[String], changedOn: Long)

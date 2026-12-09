@@ -30,6 +30,7 @@ POST   /v1/skill/gap/read                   @controllers.viewer.CompetencyContro
 POST   /v1/skill/recommend                  @controllers.viewer.CompetencyController.recommend(request: play.mvc.Http.Request)
 POST   /v1/skill/role/update                @controllers.viewer.CompetencyController.roleUpdate(request: play.mvc.Http.Request)
 POST   /v1/skill/coverage/read              @controllers.viewer.CompetencyController.coverageRead(request: play.mvc.Http.Request)
+POST   /v1/skill/role/history               @controllers.viewer.CompetencyController.roleHistoryRead(request: play.mvc.Http.Request)
 
 # Role authoring. The role -> skill map lives in role_skill, not the framework, so lern owns these
 # writes. NOT under /private on purpose: that prefix bypasses token validation. CompetencyController
@@ -40,6 +41,7 @@ POST   /v1/competency/role/retire           @controllers.viewer.CompetencyContro
 POST   /v1/competency/role/import           @controllers.viewer.CompetencyController.roleImport(request: play.mvc.Http.Request)
 POST   /v1/competency/role/assign           @controllers.viewer.CompetencyController.roleAssign(request: play.mvc.Http.Request)
 GET    /v1/competency/role/list/:frameworkId        @controllers.viewer.CompetencyController.roleList(frameworkId: String, request: play.mvc.Http.Request)
+POST   /v1/competency/role/history/user     @controllers.viewer.CompetencyController.userRoleHistoryRead(request: play.mvc.Http.Request)
 
 # Skill admin APIs (gateway-restricted, same convention as the other /private routes)
 POST   /private/v1/skill/role/update        @controllers.viewer.CompetencyController.privateRoleUpdate(request: play.mvc.Http.Request)

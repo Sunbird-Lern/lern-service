@@ -50,6 +50,7 @@ public class CompetencyController extends BaseController {
             request.getRequest().put(JsonKey.USER_ID, authUserId(request));
             request.getRequest().remove("currentRole");
             request.getRequest().put("source", "SELF");
+            request.getRequest().put("changedBy", authUserId(request));
             return actorResponseHandler(competencyActor, request, timeout, null, httpRequest);
         } catch (Exception e) {
             return CompletableFuture.completedFuture(createCommonExceptionResponse(e, httpRequest));
@@ -96,12 +97,22 @@ public class CompetencyController extends BaseController {
 
     /** Admin assigns a learner's current role. Target user is `assignUserId`, not the token. */
     public CompletionStage<Result> roleAssign(Http.Request httpRequest) {
-        return adminOnly("roleAssign", httpRequest);
+        return adminOnly("roleAssign", httpRequest, true);
     }
 
     /** The whole authoring matrix. `dryRun: true` reports the diff without writing. */
     public CompletionStage<Result> roleImport(Http.Request httpRequest) {
         return adminOnly("roleImport", httpRequest);
+    }
+
+    /** The caller's own role assignment history, newest first. */
+    public CompletionStage<Result> roleHistoryRead(Http.Request httpRequest) {
+        return self("roleHistoryRead", httpRequest);
+    }
+
+    /** One learner's role assignment history; the learner is `historyUserId`. */
+    public CompletionStage<Result> userRoleHistoryRead(Http.Request httpRequest) {
+        return adminOnly("userRoleHistoryRead", httpRequest);
     }
 
     // ---- privileged ---------------------------------------------------------------------------
@@ -168,6 +179,10 @@ public class CompetencyController extends BaseController {
 
     /** Runs `operation` only for a competency admin; otherwise 401/UNAUTHORIZED_USER. */
     private CompletionStage<Result> adminOnly(String operation, Http.Request httpRequest) {
+        return adminOnly(operation, httpRequest, false);
+    }
+
+    private CompletionStage<Result> adminOnly(String operation, Http.Request httpRequest, boolean stampCaller) {
         if (!isCompetencyAdmin(httpRequest)) {
             return CompletableFuture.completedFuture(createCommonExceptionResponse(
                 new org.sunbird.exception.ProjectCommonException(
@@ -176,7 +191,7 @@ public class CompetencyController extends BaseController {
                     org.sunbird.response.ResponseCode.UNAUTHORIZED.getResponseCode()),
                 httpRequest));
         }
-        return body(operation, httpRequest);
+        return body(operation, httpRequest, stampCaller);
     }
 
     // ---- plumbing -----------------------------------------------------------------------------
@@ -194,12 +209,18 @@ public class CompetencyController extends BaseController {
         }
     }
 
-    /** Body-driven operation; the target user is a named body key, validated in the actor. */
     private CompletionStage<Result> body(String operation, Http.Request httpRequest) {
+        return body(operation, httpRequest, false);
+    }
+
+    /** Body-driven operation; the target user is a named body key, validated in the actor. */
+    private CompletionStage<Result> body(String operation, Http.Request httpRequest, boolean stampCaller) {
         try {
             Request request = httpRequest.body().asJson() != null
                 ? createAndInitRequest(operation, httpRequest.body().asJson(), httpRequest)
                 : createAndInitRequest(operation, httpRequest);
+            // set after parsing so a body-supplied changedBy is always overwritten
+            if (stampCaller) request.getRequest().put("changedBy", authUserId(request));
             return actorResponseHandler(competencyActor, request, timeout, null, httpRequest);
         } catch (Exception e) {
             return CompletableFuture.completedFuture(createCommonExceptionResponse(e, httpRequest));
@@ -214,6 +235,7 @@ public class CompetencyController extends BaseController {
             Object target = request.getRequest().get(fromKey);
             if (target != null) request.getRequest().put(toKey, target);
             request.getRequest().put("source", "HRMS");
+            request.getRequest().remove("changedBy");
             return actorResponseHandler(competencyActor, request, timeout, null, httpRequest);
         } catch (Exception e) {
             return CompletableFuture.completedFuture(createCommonExceptionResponse(e, httpRequest));

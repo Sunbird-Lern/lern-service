@@ -33,7 +33,8 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
   private val keys = Map(
     "role_skill" -> List("framework_id", "roleid", "skillid"),
     "user_role" -> List("userid"),
-    "user_skill_evidence" -> List("userid", "skillid", "evidenceid"))
+    "user_skill_evidence" -> List("userid", "skillid", "evidenceid"),
+    "user_role_history" -> List("userid", "changeid"))
 
   /**
    * Just enough of CassandraOperation for the role and profile tables.
@@ -338,5 +339,86 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
 
     s.updateRole(RoleAssignment(learner, fw, None, Set.empty, RoleSource.SELF, 0L), null)
     s.role(learner, null).map(_.targetRoles) shouldBe Some(Set.empty)
+  }
+
+  // ---- role assignment history ------------------------------------------------------------------
+
+  "role history" should "record every assignment change, newest first, with who made it" in {
+    val (s, _) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.roleUpsert(fw, role("charge-nurse", "b"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null, changedBy = Some("admin-1"))
+    s.updateRole(RoleAssignment(learner, fw, Some("staff-nurse-icu"), Set("charge-nurse"), RoleSource.SELF, 0L),
+      null, changedBy = Some(learner))
+
+    val h = s.roleAssignmentHistory(learner, null)
+    h.map(_.source) shouldBe List(RoleSource.SELF, RoleSource.HRMS)
+    h.map(_.changedBy) shouldBe List(Some(learner), Some("admin-1"))
+    h.head.targetRoles shouldBe Set("charge-nurse")
+    h.last.assignedRole shouldBe Some("staff-nurse-icu")
+  }
+
+  it should "not record an assignment that changes nothing" in {
+    val (s, _) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    s.roleAssignmentHistory(learner, null) should have size 1
+  }
+
+  it should "not fail the assignment when the history write fails" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    store.failNthRow(2) // row 1: user_role; row 2: its history row
+    noException should be thrownBy s.assignRole(learner, fw, "staff-nurse-icu", null)
+
+    s.role(learner, null).flatMap(_.currentRole) shouldBe Some("staff-nurse-icu")
+    s.roleAssignmentHistory(learner, null) shouldBe empty
+  }
+
+  // ---- role_skill dates -------------------------------------------------------------------------
+
+  private def roleSkillDates(store: InMemoryCassandra, col: String): Map[AnyRef, AnyRef] =
+    store.tables("role_skill").values.map(r => r.get("skillid") -> r.get(col)).toMap
+
+  "roleUpsert" should "keep the date a requirement was first added" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    val old = new util.Date(1000L)
+    store.tables("role_skill").values.foreach(_.put("added_on", old))
+
+    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
+    roleSkillDates(store, "added_on")("a") shouldBe old
+    roleSkillDates(store, "added_on")("b") should not be old
+  }
+
+  it should "move updated_on on every row when the role changes, and keep it when nothing changes" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    val old = new util.Date(1000L)
+    store.tables("role_skill").values.foreach(_.put("updated_on", old))
+
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    roleSkillDates(store, "updated_on")("a") shouldBe old
+
+    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
+    val after = roleSkillDates(store, "updated_on")
+    after("a") should not be old
+    after("a") shouldBe after("b")
+    s.roleRead(fw, Some("staff-nurse-icu"), null).head.updatedOn shouldBe after("a").asInstanceOf[util.Date].getTime
+  }
+
+  "roleRetire" should "move updated_on once, not on a repeat retire" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    val old = new util.Date(1000L)
+    store.tables("role_skill").values.foreach(_.put("updated_on", old))
+
+    s.roleRetire(fw, "staff-nurse-icu", null)
+    roleSkillDates(store, "updated_on")("a") should not be old
+
+    store.tables("role_skill").values.foreach(_.put("updated_on", old))
+    s.roleRetire(fw, "staff-nurse-icu", null)
+    roleSkillDates(store, "updated_on")("a") shouldBe old
   }
 }

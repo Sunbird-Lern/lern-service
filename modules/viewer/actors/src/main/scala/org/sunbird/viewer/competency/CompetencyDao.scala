@@ -118,7 +118,8 @@ class CompetencyDao(cassandra: CassandraOperation, keyspace: String) {
         roleName = get(r, "role_name").getOrElse(role),
         status = get(r, "status").getOrElse(RoleStatus.LIVE),
         version = intOf(r, "version").getOrElse(1),
-        addedOn = dateOf(r, "added_on").getOrElse(0L))
+        addedOn = dateOf(r, "added_on").getOrElse(0L),
+        updatedOn = dateOf(r, "updated_on").getOrElse(0L))
     }
 
   /**
@@ -136,6 +137,7 @@ class CompetencyDao(cassandra: CassandraOperation, keyspace: String) {
       row.put("status", r.status)
       row.put("version", Integer.valueOf(r.version))
       row.put("added_on", new util.Date(if (r.addedOn > 0) r.addedOn else now))
+      row.put("updated_on", new util.Date(if (r.updatedOn > 0) r.updatedOn else now))
       row.asInstanceOf[util.Map[String, AnyRef]]
     }
     cassandra.batchInsertLogged(keyspace, ROLE_SKILL_TABLE, records.asJava, ctx)
@@ -153,6 +155,34 @@ class CompetencyDao(cassandra: CassandraOperation, keyspace: String) {
       mapOf("framework_id" -> frameworkId, "roleid" -> roleId, "skillid" -> sk))
     cassandra.batchDelete(keyspace, ROLE_SKILL_TABLE, keys.asJava, ctx)
   }
+
+  // ---- role assignment history ----------------------------------------------------------------
+
+  def insertRoleAssignmentChange(c: RoleAssignmentChange, ctx: RequestContext): Unit = {
+    val row = new util.HashMap[String, AnyRef]()
+    row.put("userid", c.userId)
+    row.put("changeid", c.changeId)
+    row.put("framework_id", c.frameworkId)
+    c.assignedRole.foreach(v => row.put("assigned_role", v))
+    row.put("target_roles", c.targetRoles.asJava)
+    row.put("source", c.source)
+    c.changedBy.foreach(v => row.put("changed_by", v))
+    row.put("changed_on", new util.Date(c.changedOn))
+    cassandra.insertRecord(keyspace, ROLE_HISTORY_TABLE, row.asInstanceOf[util.Map[String, AnyRef]], ctx)
+  }
+
+  /** A learner's role changes, newest first. */
+  def roleAssignmentHistory(userId: String, ctx: RequestContext): List[RoleAssignmentChange] =
+    read(ROLE_HISTORY_TABLE, Map("userid" -> userId), ctx).flatMap { r =>
+      get(r, "changeid").map(id => RoleAssignmentChange(
+        userId = userId, changeId = id,
+        frameworkId = get(r, "framework_id").getOrElse(""),
+        assignedRole = get(r, "assigned_role"),
+        targetRoles = setOf(r, "target_roles"),
+        source = get(r, "source").getOrElse(""),
+        changedBy = get(r, "changed_by"),
+        changedOn = dateOf(r, "changed_on").getOrElse(0L)))
+    }.sortBy(_.changeId)(Ordering[String].reverse)
 
   // ---- enrolments (read-only, for reprojection) -----------------------------------------------
 
@@ -184,6 +214,18 @@ object CompetencyDao {
   val ROLE_SKILL_TABLE = "role_skill"
   val ENROLMENT_TABLE = "user_enrolments"
   val ASSESSMENT_TABLE = "assessment_aggregator"
+  val ROLE_HISTORY_TABLE = "user_role_history"
+
+  private val lastChange = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  // strictly increasing within this JVM, so two changes in one millisecond keep their order
+  def nextChangeTime(): Long = lastChange.updateAndGet(p => math.max(p + 1, System.currentTimeMillis()))
+
+  def changeId(at: Long): String = f"$at%019d:${java.util.UUID.randomUUID()}"
+
+  private[competency] def setOf(r: util.Map[String, AnyRef], col: String): Set[String] =
+    Option(r.get(col)).orElse(Option(r.get(camel(col))))
+      .map(_.asInstanceOf[util.Collection[String]].asScala.toSet).getOrElse(Set.empty)
 
   private def mapOf(kv: (String, AnyRef)*): util.Map[String, AnyRef] = {
     val m = new util.HashMap[String, AnyRef]()

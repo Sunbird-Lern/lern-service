@@ -14,16 +14,20 @@ Branch: `feat/competency-framework-design`. Controller: `CompetencyController` �
 | POST | `/v1/skill/role/update` | Learner sets own target roles |
 | POST | `/v1/skill/coverage/read` | Skill coverage of a programme (authoring check) |
 | GET | `/v1/competency/role/list/:frameworkId` | Live roles → skill map and role names, from `role_skill` only (no Knowlg call); 404 when the framework has no roles |
+| POST | `/v1/skill/role/history` | Learner's own role assignment history, newest first |
 
 ### Role authoring (admin only — checked in controller against the user token)
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/competency/role/read` | Roles as authored, including retired |
+| POST | `/v1/competency/role/read` | Roles as authored, including retired; each role carries `updatedOn` |
 | POST | `/v1/competency/role/upsert` | Replace one role's full skill set (`reactivate: true` brings back a retired role) |
 | POST | `/v1/competency/role/retire` | Retire a role (never deleted) |
 | POST | `/v1/competency/role/import` | Bulk import of the role × skill matrix (`dryRun` supported) |
 | POST | `/v1/competency/role/assign` | Assign a learner's current role |
+| POST | `/v1/competency/role/history/user` | One learner's role assignment history (`historyUserId`), newest first |
+
+Role history responses: `{ userId, count, history: [{ frameworkId, assignedRole, targetRoles, source, changedBy, changedOn }] }`. `changedBy` is the caller's user id from the token, set by the controller on `role/update` and `role/assign`; it is null for `/private` HRMS writes, which are identified by `source = HRMS`.
 
 ### Optional — internal admin and operations (viewer module only, not exposed in the `lern` runtime)
 
@@ -48,8 +52,9 @@ Keyspace: `sunbird_courses`. Schema file: `modules/viewer/actors/src/main/resour
 | Table | Primary key | Holds |
 |---|---|---|
 | `user_skill_evidence` | `((userid), skillid, evidenceid)` | Append-only evidence ledger (course, assessment, learning path, external). Only `revoked` is updated. A skill is held while it has a non-revoked row; the profile is computed from this table on read |
-| `role_skill` | `(framework_id, roleid, skillid)` | Role → required leaf skills (source of truth); `role_name`, `status`, `version` |
+| `role_skill` | `(framework_id, roleid, skillid)` | Role → required leaf skills (source of truth); `role_name`, `status`, `version`, `added_on` (when the skill was first required), `updated_on` (when the role last changed: skills added or removed, renamed, retired, reactivated; same on every row of a role) |
 | `user_role` | `(userid)` | Learner's `assigned_role` and `target_roles` per framework |
+| `user_role_history` | `((userid), changeid)` | Append-only log of `user_role` writes that changed the assignment: `assigned_role`, `target_roles`, `source`, `changed_by`, `changed_on`. `changeid` is `<zero-padded millis>:<uuid>`, newest first |
 
 ### Altered tables
 

@@ -9,7 +9,7 @@ import org.sunbird.learner.util.Util
 import org.sunbird.request.{Request, RequestContext}
 import org.sunbird.response.{Response, ResponseCode}
 import org.sunbird.viewer.competency.{CompetencyService, CoverageRow, GapCalculator, GapRow,
-  RankedCandidate, RoleAssignment, RoleDefinition, RoleDiff, RoleSource, RoleStatus}
+  RankedCandidate, RoleAssignment, RoleAssignmentChange, RoleDefinition, RoleDiff, RoleSource, RoleStatus}
 
 import java.util
 import scala.collection.JavaConverters._
@@ -52,6 +52,8 @@ class CompetencyActor extends BaseEnrolmentActor {
       case "roleAssign"      => roleAssign(request)
       case "reproject"       => reproject(request)
       case "cacheInvalidate" => cacheInvalidate(request)
+      case "roleHistoryRead"     => roleHistoryRead(request)
+      case "userRoleHistoryRead" => userRoleHistoryRead(request)
       case _                 => onReceiveUnsupportedOperation(request.getOperation)
     }
   }
@@ -243,7 +245,7 @@ class CompetencyActor extends BaseEnrolmentActor {
     // only a privileged caller may set the current role; the controller enforces that
     val current = str(request, "currentRole").orElse(existing.flatMap(_.currentRole))
     service.updateRole(RoleAssignment(uid, frameworkId, current, targets,
-      str(request, "source").getOrElse(RoleSource.SELF), System.currentTimeMillis()), ctx)
+      str(request, "source").getOrElse(RoleSource.SELF), System.currentTimeMillis()), ctx, str(request, "changedBy"))
     reply("status" -> "SUCCESS")
   }
 
@@ -337,6 +339,7 @@ class CompetencyActor extends BaseEnrolmentActor {
     m.put("skillCount", Integer.valueOf(r.skills.size))
     m.put("status", r.status)
     m.put("version", Integer.valueOf(r.version))
+    m.put("updatedOn", if (r.updatedOn > 0) new util.Date(r.updatedOn) else null)
     m
   }
 
@@ -352,7 +355,7 @@ class CompetencyActor extends BaseEnrolmentActor {
     val frameworkId = require(request, "frameworkId")
     val target = require(request, "assignUserId")
     val role = require(request, "role")
-    val a = service.assignRole(target, frameworkId, role, ctx)
+    val a = service.assignRole(target, frameworkId, role, ctx, str(request, "changedBy"))
     logger.info(ctx, s"competency.api: roleAssign | user=$target role=$role framework=$frameworkId")
     reply("userId" -> a.userId,
       "frameworkId" -> a.frameworkId,
@@ -370,6 +373,30 @@ class CompetencyActor extends BaseEnrolmentActor {
       "roles" -> roles.map(roleRow).asJava,
       "count" -> Integer.valueOf(roles.size))
   }
+
+  private def assignmentRow(c: RoleAssignmentChange): util.Map[String, AnyRef] = {
+    val m = new util.HashMap[String, AnyRef]()
+    m.put("frameworkId", c.frameworkId)
+    m.put("assignedRole", c.assignedRole.orNull)
+    m.put("targetRoles", c.targetRoles.toList.sorted.asJava)
+    m.put("source", c.source)
+    m.put("changedBy", c.changedBy.orNull)
+    m.put("changedOn", new util.Date(c.changedOn))
+    m
+  }
+
+  private def assignmentHistory(uid: String, ctx: RequestContext): Unit = {
+    val h = service.roleAssignmentHistory(uid, ctx)
+    reply("userId" -> uid, "history" -> h.map(assignmentRow).asJava, "count" -> Integer.valueOf(h.size))
+  }
+
+  /** The caller's own role changes, newest first. */
+  private def roleHistoryRead(request: Request): Unit =
+    assignmentHistory(userId(request), request.getRequestContext)
+
+  /** One learner's role changes, for an admin; the learner is `historyUserId`. */
+  private def userRoleHistoryRead(request: Request): Unit =
+    assignmentHistory(require(request, "historyUserId"), request.getRequestContext)
 
   /**
    * Replaces a role's requirement set. `skills` is the FULL set; anything absent is removed.
