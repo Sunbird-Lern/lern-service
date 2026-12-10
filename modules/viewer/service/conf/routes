@@ -11,6 +11,9 @@ POST /v1/view/end                       @controllers.viewer.ViewController.viewE
 
 # Recompute roll-up (admin/ops) — mirrors legacy /v1/activity/agg, targets the aggregator
 POST /v1/view/agg                       @controllers.viewer.ViewAggregateController.agg(request: play.mvc.Http.Request)
+# Service-to-service from lern enrolment in distributed mode (userId in the body; /private bypasses token validation and is not gateway-routed)
+POST /private/v1/view/agg               @controllers.viewer.ViewAggregateController.privateAgg(request: play.mvc.Http.Request)
+POST /private/v1/view/enrol-hook        @controllers.viewer.ViewAggregateController.privateEnrolHook(request: play.mvc.Http.Request)
 
 # Read + summary APIs
 POST   /v1/view/read                    @controllers.viewer.ViewController.viewRead(request: play.mvc.Http.Request)
@@ -20,3 +23,29 @@ POST   /v1/summary/read                 @controllers.viewer.ViewSummaryControlle
 GET    /v1/summary/list/:userId         @controllers.viewer.ViewSummaryController.summaryList(userId: String, request: play.mvc.Http.Request)
 GET    /v1/summary/download/:userId     @controllers.viewer.ViewSummaryController.summaryDownload(userId: String, request: play.mvc.Http.Request)
 DELETE /v1/summary/delete/:userId       @controllers.viewer.ViewSummaryController.summaryDelete(userId: String, request: play.mvc.Http.Request)
+
+# Skill profile APIs
+POST   /v1/skill/profile/read               @controllers.viewer.CompetencyController.profileRead(request: play.mvc.Http.Request)
+POST   /v1/skill/gap/read                   @controllers.viewer.CompetencyController.gapRead(request: play.mvc.Http.Request)
+POST   /v1/skill/recommend                  @controllers.viewer.CompetencyController.recommend(request: play.mvc.Http.Request)
+POST   /v1/skill/role/update                @controllers.viewer.CompetencyController.roleUpdate(request: play.mvc.Http.Request)
+POST   /v1/skill/coverage/read              @controllers.viewer.CompetencyController.coverageRead(request: play.mvc.Http.Request)
+POST   /v1/skill/role/history               @controllers.viewer.CompetencyController.roleHistoryRead(request: play.mvc.Http.Request)
+
+# Role authoring. The role -> skill map lives in role_skill, not the framework, so lern owns these
+# writes. NOT under /private on purpose: that prefix bypasses token validation. CompetencyController
+# restricts them to org and system admins.
+POST   /v1/competency/role/read             @controllers.viewer.CompetencyController.roleDefRead(request: play.mvc.Http.Request)
+POST   /v1/competency/role/upsert           @controllers.viewer.CompetencyController.roleUpsert(request: play.mvc.Http.Request)
+POST   /v1/competency/role/retire           @controllers.viewer.CompetencyController.roleRetire(request: play.mvc.Http.Request)
+POST   /v1/competency/role/import           @controllers.viewer.CompetencyController.roleImport(request: play.mvc.Http.Request)
+POST   /v1/competency/role/assign           @controllers.viewer.CompetencyController.roleAssign(request: play.mvc.Http.Request)
+GET    /v1/competency/role/list/:frameworkId        @controllers.viewer.CompetencyController.roleList(frameworkId: String, request: play.mvc.Http.Request)
+POST   /v1/competency/role/history/user     @controllers.viewer.CompetencyController.userRoleHistoryRead(request: play.mvc.Http.Request)
+
+# Skill admin APIs (gateway-restricted, same convention as the other /private routes)
+POST   /private/v1/skill/role/update        @controllers.viewer.CompetencyController.privateRoleUpdate(request: play.mvc.Http.Request)
+POST   /private/v1/skill/evidence/import    @controllers.viewer.CompetencyController.evidenceImport(request: play.mvc.Http.Request)
+POST   /private/v1/skill/evidence/revoke    @controllers.viewer.CompetencyController.evidenceRevoke(request: play.mvc.Http.Request)
+POST   /private/v1/skill/reproject          @controllers.viewer.CompetencyController.reproject(request: play.mvc.Http.Request)
+POST   /private/v1/competency/cache/invalidate   @controllers.viewer.CompetencyController.cacheInvalidate(request: play.mvc.Http.Request)

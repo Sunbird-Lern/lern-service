@@ -84,7 +84,8 @@ class CourseConsumptionActorTest extends FlatSpec with Matchers with MockFactory
         (esService.search(_: SearchDTO, _: String, _: RequestContext)).expects(*,*,*).returns(concurrent.Future{validBatchData()})
         (cassandraOperation.getRecords(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.List[String], _:RequestContext)).expects(*,*,*,*,*).returns(response)
         (cassandraOperation.batchInsertLogged(_: String, _: String, _: java.util.List[java.util.Map[String, AnyRef]], _:RequestContext)).expects(*,*,*,*)
-        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments",*,*,true,*)
+        stubEnrolment(cassandraOperation)
+        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments",*,*,false,*)
         val result = callActor(getStateUpdateRequest(), Props(new ContentConsumptionActor(mockActivityAggregatorActor, mockAssessmentAggregatorActor).setCassandraOperation(cassandraOperation, false).setEsService(esService)))
         assert(null!= result)
     }
@@ -102,7 +103,8 @@ class CourseConsumptionActorTest extends FlatSpec with Matchers with MockFactory
               !rows.isEmpty && rows.get(0).containsKey("collectionid") && rows.get(0).containsKey("contextid") &&
                 !rows.get(0).containsKey("courseid") && !rows.get(0).containsKey("batchid")
           })
-        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments",*,*,true,*)
+        stubEnrolment(cassandraOperation)
+        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments",*,*,false,*)
         val result = callActor(getStateUpdateRequest(), Props(new ContentConsumptionActor(mockActivityAggregatorActor, mockAssessmentAggregatorActor).setCassandraOperation(cassandraOperation, false).setEsService(esService)))
         assert(null != result)
     }
@@ -149,9 +151,52 @@ class CourseConsumptionActorTest extends FlatSpec with Matchers with MockFactory
         response.put("response", new java.util.ArrayList[java.util.Map[String, AnyRef]]())
         (cassandraOperation.getRecords(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.List[String], _:RequestContext)).expects(*,*,*,*,*).returns(response)
         (cassandraOperation.batchInsertLogged(_: String, _: String, _: java.util.List[java.util.Map[String, AnyRef]], _:RequestContext)).expects(*,*,*,*)
-        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments",*,*,true,*)
+        stubEnrolment(cassandraOperation)
+        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments",*,*,false,*)
         val result = callActorForFailure(getAssementUpdateRequest(), Props(new ContentConsumptionActor(mockActivityAggregatorActor, mockAssessmentAggregatorActor).setCassandraOperation(cassandraOperation, false).setEsService(esService)))
         assert(result.getErrorResponseCode == ResponseCode.CLIENT_ERROR.getResponseCode)
+    }
+
+    // the enrolment existence read before the last-read stamp; active=null models a row created by an update
+    def stubEnrolment(cassandraOperation: CassandraOperation, active: AnyRef = java.lang.Boolean.TRUE, rowExists: Boolean = true): Unit = {
+        val r = new Response()
+        val rows = new java.util.ArrayList[java.util.Map[String, AnyRef]]()
+        if (rowExists) rows.add(new java.util.HashMap[String, AnyRef]() {{ put("active", active) }})
+        r.put("response", rows)
+        (cassandraOperation.getRecordByIdentifier(_: String, _: String, _: Object, _: java.util.List[String], _: RequestContext))
+          .expects("sunbird_courses", "user_enrolments", *, *, *).returns(r)
+    }
+
+    "update Consumption" should "stamp last-read on the request's course" in {
+        val cassandraOperation = mock[CassandraOperation]
+        val esService = mock[ElasticSearchService]
+        val response = new Response()
+        response.put("response", new java.util.ArrayList[java.util.Map[String, AnyRef]]())
+        (esService.search(_: SearchDTO, _: String, _: RequestContext)).expects(*,*,*).returns(concurrent.Future{validBatchData()})
+        (cassandraOperation.getRecords(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.List[String], _:RequestContext)).expects(*,*,*,*,*).returns(response)
+        (cassandraOperation.batchInsertLogged(_: String, _: String, _: java.util.List[java.util.Map[String, AnyRef]], _:RequestContext)).expects(*,*,*,*)
+        stubEnrolment(cassandraOperation)
+        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext))
+          .expects(where { (_: String, _: String, sel: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _: RequestContext) =>
+              sel.get("courseId") == "do_123" && sel.get("batchId") == "0123" && sel.get("userId") == "user1" })
+        val result = callActor(getStateUpdateRequest(), Props(new ContentConsumptionActor(mockActivityAggregatorActor, mockAssessmentAggregatorActor).setCassandraOperation(cassandraOperation, false).setEsService(esService)))
+        assert(null != result)
+    }
+
+    it should "not write the enrolment row when the learner is not enrolled in the batch" in {
+        for ((active, exists) <- List((java.lang.Boolean.TRUE, false), (null, true))) {
+            val cassandraOperation = mock[CassandraOperation]
+            val esService = mock[ElasticSearchService]
+            val response = new Response()
+            response.put("response", new java.util.ArrayList[java.util.Map[String, AnyRef]]())
+            (esService.search(_: SearchDTO, _: String, _: RequestContext)).expects(*,*,*).returns(concurrent.Future{validBatchData()})
+            (cassandraOperation.getRecords(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.List[String], _:RequestContext)).expects(*,*,*,*,*).returns(response)
+            (cassandraOperation.batchInsertLogged(_: String, _: String, _: java.util.List[java.util.Map[String, AnyRef]], _:RequestContext)).expects(*,*,*,*)
+            stubEnrolment(cassandraOperation, active, exists)
+            // no updateRecordV2 expectation -> a write would fail the strict mock
+            val result = callActor(getStateUpdateRequest(), Props(new ContentConsumptionActor(mockActivityAggregatorActor, mockAssessmentAggregatorActor).setCassandraOperation(cassandraOperation, false).setEsService(esService)))
+            assert(null != result)
+        }
     }
 
     def callActor(request: Request, props: Props): Response = {
@@ -360,7 +405,8 @@ class CourseConsumptionActorTest extends FlatSpec with Matchers with MockFactory
         })
         (cassandraOperation.getRecords(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.List[String], _:RequestContext)).expects(*, *, *, *, *).returns(response)
         (cassandraOperation.batchInsertLogged(_: String, _: String, _: java.util.List[java.util.Map[String, AnyRef]], _:RequestContext)).expects(*, *, *, *)
-        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments", *, *, true, *)
+        stubEnrolment(cassandraOperation)
+        (cassandraOperation.updateRecordV2(_: String, _: String, _: java.util.Map[String, AnyRef], _: java.util.Map[String, AnyRef], _: Boolean, _:RequestContext)).expects("sunbird_courses", "user_enrolments", *, *, false, *)
         val result = callActor(getStateUpdateRequestWithProgress(), Props(new ContentConsumptionActor(mockActivityAggregatorActor, mockAssessmentAggregatorActor).setCassandraOperation(cassandraOperation, false).setEsService(esService)))
         assert(null != result)
     }

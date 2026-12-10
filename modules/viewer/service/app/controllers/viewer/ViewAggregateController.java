@@ -37,6 +37,25 @@ public class ViewAggregateController extends BaseController {
         }
     }
 
+    // service-to-service (lern enrolment, distributed mode): the learner comes from the body; /private is not routed by the gateway
+    public CompletionStage<Result> privateAgg(Http.Request httpRequest) {
+        return privateCall("aggregate", httpRequest);
+    }
+
+    public CompletionStage<Result> privateEnrolHook(Http.Request httpRequest) {
+        return privateCall("enrolHook", httpRequest);
+    }
+
+    private CompletionStage<Result> privateCall(String operation, Http.Request httpRequest) {
+        try {
+            Request request = createAndInitRequest(operation, httpRequest.body().asJson(), httpRequest);
+            validate(request);
+            return actorResponseHandler(viewerAggregatorActor, request, timeout, null, httpRequest);
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(createCommonExceptionResponse(e, httpRequest));
+        }
+    }
+
     private void validate(Request request) {
         String userId = (String) request.get(JsonKey.USER_ID);
         Object courseId = request.get(JsonKey.COURSE_ID);

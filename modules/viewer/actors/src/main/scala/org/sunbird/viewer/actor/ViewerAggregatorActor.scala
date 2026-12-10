@@ -14,6 +14,7 @@ import org.sunbird.kafka.KafkaClient
 import org.sunbird.keys.JsonKey
 import org.sunbird.learner.util.Util
 import org.sunbird.request.{Request, RequestContext}
+import org.sunbird.viewer.util.EnrolmentGuard
 
 import java.util
 import scala.collection.JavaConverters._
@@ -32,7 +33,20 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
   private val enrolmentDBInfo = Util.dbInfoMap.get(JsonKey.LEARNER_COURSE_DB)
   private val activityAggDBInfo = Util.dbInfoMap.get(JsonKey.GROUP_ACTIVITY_DB)
   private val consumptionDBInfo = Util.dbInfoMap.get(JsonKey.LEARNER_CONTENT_DB)
+  private val courseBatchDBInfo = Util.dbInfoMap.get(JsonKey.COURSE_BATCH_DB)
   private val CONSUMPTION_TABLE = "user_content_consumption"
+
+  private lazy val lpProgression = new org.sunbird.viewer.engine.LpProgression(
+    context, cassandraOperation, hierarchyRelationsUtil, certificateUtil,
+    enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName,
+    courseBatchDBInfo.getKeySpace, courseBatchDBInfo.getTableName,
+    reAggregate _)
+
+  private def reAggregate(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
+    val req = new Request(); req.setRequestContext(ctx); req.setOperation("aggregate")
+    req.put(JsonKey.USER_ID, userId); req.put("courseId", courseId); req.put("batchId", batchId)
+    self.tell(req, org.apache.pekko.actor.ActorRef.noSender)
+  }
 
   override def onReceive(request: Request): Unit = {
     request.getOperation match {
@@ -80,7 +94,8 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
   private def recomputeStrict(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
     val rows = readConsumption(userId, courseId, batchId, ctx)
     if (CollectionUtils.isEmpty(rows)) {
-      logger.info(ctx, s"viewer.rollup: no-consumption skip | user=$userId course=$courseId")
+      logger.info(ctx, s"viewer.rollup: no-consumption | user=$userId course=$courseId")
+      lpProgression.onAggregated(userId, courseId, batchId, Set.empty, ctx)
       return
     }
     val contentStatusMap: Map[String, ContentStatus] = activityAggUtil.getContentStatusFromContents(rows)
@@ -168,15 +183,17 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
                                   ctx: RequestContext): Unit = {
     val uc = UserContentConsumption(userId, batchId, courseId, contentStatusMap)
 
-    // Per-learner optional COURSES from user_enrolments.optional_nodes (LP policy; course-level).
-    val perLearnerOptionalCourses: List[String] = readOptionalNodes(userId, courseId, batchId, ctx)
-
     // Root leaves + the tree's nodes (via ancestors) — needed before computing effectiveOptional.
     val leafNodes = hierarchyRelationsUtil.getLeafNodes(courseId, courseId, ctx)
     if (leafNodes.isEmpty) {
       logger.warn(ctx, s"ViewerAggregatorActor: no leafNodes for courseId=$courseId; is hierarchy_relations published?", null)
       return
     }
+
+    // The user's enrolment partition, read once: the root row's optional_nodes here, every tree row in writeAllNodeEnrolments.
+    val enrolRows = readEnrolments(userId, ctx)
+    // Per-learner optional COURSES from user_enrolments.optional_nodes (LP policy; course-level).
+    val perLearnerOptionalCourses: List[String] = optionalNodesOf(enrolRows, courseId, batchId)
     val ancestors: Map[String, List[String]] = uc.contents.map { case (contentId, content) =>
       (contentId, hierarchyRelationsUtil.getAncestors(courseId, content.contentId, ctx))
     }.toMap
@@ -188,12 +205,24 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
     val optionalCourseLeaves = perLearnerOptionalCourses.flatMap(c => hierarchyRelationsUtil.getLeafNodes(courseId, c, ctx)).distinct
     val effectiveOptional: List[String] = (hierarchyOptionalLeaves ++ optionalCourseLeaves).distinct
 
+    // per-node batch context: the LP root + its levels keep the LP batch (cb:B); a course — and any
+    // unit/module under it — use that course's child batch (cb:B:course).
+    val trackableSet: Set[String] = hierarchyRelationsUtil.getTrackableNodes(courseId, ctx).toSet
+    def ownerCourseOf(node: String): Option[String] =
+      if (trackableSet.contains(node)) Some(node)
+      else ancestors.values.collectFirst {
+        case anc if anc.contains(node) => anc.dropWhile(_ != node).drop(1).find(trackableSet.contains)
+      }.flatten
+    val contextOf: String => String = node =>
+      if (node == courseId) "cb:" + batchId
+      else ownerCourseOf(node).map(c => "cb:" + batchId + ":" + c).getOrElse("cb:" + batchId)
+
     // Aggregates: root + every ancestor node; required per node = its leafNodes − effectiveOptional.
-    val courseAgg = activityAggUtil.computeCourseActivityAgg(uc, leafNodes, effectiveOptional, ctx)
+    val courseAgg = activityAggUtil.computeCourseActivityAgg(uc, leafNodes, effectiveOptional, contextOf, ctx)
     val collectionsWithLeafNodes: Map[String, List[String]] = childCollections.map { col =>
       (col, hierarchyRelationsUtil.getLeafNodes(courseId, col, ctx).diff(effectiveOptional))
     }.toMap
-    val moduleAggs = activityAggUtil.computeModuleActivityAgg(uc, courseId, ancestors, collectionsWithLeafNodes, ctx)
+    val moduleAggs = activityAggUtil.computeModuleActivityAgg(uc, courseId, ancestors, collectionsWithLeafNodes, contextOf, ctx)
 
     val allAggs: List[UserEnrolmentAgg] = courseAgg.toList ++ moduleAggs
 
@@ -207,8 +236,15 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
     moduleAggs.foreach(a => nodeProgress(a.activityAgg.activity_id) =
       (completedCountOf(a), collectionsWithLeafNodes.getOrElse(a.activityAgg.activity_id, Nil)))
 
+    // An LP root's progress/status is owned by LpProgressionEngine (course counts), not by the
+    // leaf rollup. Writing both here and there let the leaf write consume the 0->2 transition that
+    // guards the LP certificate, so the rollup only maintains contentStatus on an LP root.
+    val isLpRoot = trackableSet.nonEmpty
     // Update user_enrolments status for every enrolled node in this tree (keyed off existing rows; root included)
-    writeAllNodeEnrolments(userId, courseId, batchId, nodeProgress.toMap, contentStatusMap, storeContentStatus, ctx)
+    val completedNow = writeAllNodeEnrolments(userId, courseId, batchId, enrolRows, nodeProgress.toMap, contentStatusMap,
+      storeContentStatus, isLpRoot, ctx)
+
+    lpProgression.onAggregated(userId, courseId, batchId, completedNow, ctx)
   }
 
   // NoContext: the write key is collapsed, so find the user's real active enrolments the completion affects and recompute each.
@@ -283,14 +319,13 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
 
   // update every node's enrolment row in this tree; matches on courseid ∈ tree AND this LP's batchid (standalone enrolments untouched)
   private def writeAllNodeEnrolments(userId: String, rootId: String, batchId: String,
+                                     enrolRows: List[util.Map[String, AnyRef]],
                                      nodeProgress: Map[String, (Int, List[String])],
-                                     contentStatusMap: Map[String, ContentStatus], storeContentStatus: Boolean, ctx: RequestContext): Unit = {
-    val filters = new util.HashMap[String, AnyRef]() {{ put("userid", userId) }}
-    val enrolRows = cassandraOperation.getRecords(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName,
-      filters.asInstanceOf[util.Map[String, AnyRef]], null, ctx)
-      .getResult.getOrDefault(JsonKey.RESPONSE, new util.ArrayList[util.Map[String, AnyRef]])
-      .asInstanceOf[util.List[util.Map[String, AnyRef]]]
-    enrolRows.asScala.foreach { row =>
+                                     contentStatusMap: Map[String, ContentStatus], storeContentStatus: Boolean,
+                                     isLpRoot: Boolean, ctx: RequestContext): Set[String] = {
+    val completedNow = scala.collection.mutable.Set[String]()
+    val guard = EnrolmentGuard.condition
+    enrolRows.foreach { row =>
       // createResponse maps DB columns to camelCase (courseid->courseId, batchid->batchId)
       val nodeId = Option(row.get("courseId")).map(_.toString).orNull
       val nodeCtx = Option(row.get("batchId")).map(_.toString).orNull
@@ -300,32 +335,86 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
         val required = requiredLeaves.size
         val status = activityAggUtil.getCompletionStatus(completedCount, required)
         val pct = activityAggUtil.getCompletionPercentage(completedCount, required)
-        val currentStatus = Option(row.get("status")).map(_.asInstanceOf[Number].intValue()).getOrElse(0)
-        // updateRecordV2 replaces the whole contentstatus column, so merge fresh leaf statuses into the existing map (avoid clobbering
-        // unseen leaves). Skipped entirely for NoContext Content (storeContentStatus=false), which is resolve-on-read.
-        val mergedContentStatus: java.util.Map[String, AnyRef] =
-          if (storeContentStatus) {
-            val nodeContentStatus: Map[String, AnyRef] =
-              requiredLeaves.flatMap(l => contentStatusMap.get(l).map(cs => l -> Integer.valueOf(cs.status).asInstanceOf[AnyRef])).toMap
-            ViewerAggregatorActor.mergeContentStatus(row.get("contentStatus"), nodeContentStatus)
-          } else null
-        val selectMap = new util.HashMap[String, AnyRef]() {{
-          put("userid", userId); put("courseid", nodeId); put("batchid", nodeCtx)
-        }}
-        val updateMap = new util.HashMap[String, AnyRef]() {{
-          put("progress", Integer.valueOf(completedCount))
-          put("status", Integer.valueOf(status))
-          put("completionpercentage", Integer.valueOf(pct))
-          // NoContext Content is resolve-on-read: skip the stored map (a content-level completion belongs to every course containing the leaf)
-          if (storeContentStatus) put("contentstatus", mergedContentStatus)
-          if (status == 2 && currentStatus != 2) put("completedon", new java.util.Date())
-        }}
-        cassandraOperation.updateRecordV2(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, selectMap, updateMap, true, ctx)
-        if (status == 2 && currentStatus != 2) {
-          logger.info(ctx, s"viewer.rollup: node completed | user=$userId course=$nodeId batch=$nodeCtx")
-          publishCompletionEvents(userId, nodeId, nodeCtx, ctx)
+        val currentStatus = intOf(row.get("status"))
+        if (status == 2) completedNow += nodeId
+        val rootOwnedByLp = isLpRoot && nodeId == rootId
+        // NoContext Content is resolve-on-read: no stored map (a content-level completion belongs to every course containing the leaf)
+        val delta: util.Map[String, AnyRef] =
+          if (storeContentStatus) ViewerAggregatorActor.contentStatusDelta(row.get("contentStatus"),
+            requiredLeaves.flatMap(l => contentStatusMap.get(l).map(cs => l -> Integer.valueOf(cs.status).asInstanceOf[AnyRef])).toMap)
+          else new util.HashMap[String, AnyRef]()
+        val scalarsChanged = !rootOwnedByLp && (status != currentStatus || completedCount != intOf(row.get("progress")) ||
+          pct != intOf(Option(row.get("completionPercentage")).getOrElse(row.get("completionpercentage"))))
+        val terminal = EnrolmentGuard.skipsCompleted && currentStatus == 2
+        if (!terminal && (scalarsChanged || !delta.isEmpty)) {
+          val selectMap = new util.LinkedHashMap[String, AnyRef]() {{
+            put("userid", userId); put("courseid", nodeId); put("batchid", nodeCtx)
+          }}
+          val setValues = new util.LinkedHashMap[String, AnyRef]()
+          if (scalarsChanged) {
+            setValues.put("progress", Integer.valueOf(completedCount))
+            setValues.put("status", Integer.valueOf(status))
+            setValues.put("completionpercentage", Integer.valueOf(pct))
+            if (status == 2 && currentStatus != 2) setValues.put("completedon", new java.util.Date())
+          }
+          val appends = if (delta.isEmpty) EnrolmentGuard.NoAppends
+            else util.Collections.singletonMap[String, util.Map[String, AnyRef]]("contentstatus", delta)
+          val applied = cassandraOperation.updateRecordIf(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName,
+            selectMap, setValues, appends, guard, ctx)
+          if (!applied) logger.info(ctx, s"viewer.rollup: enrolment write not applied (completed or missing) | user=$userId course=$nodeId batch=$nodeCtx")
+          // events once per completion: only the write that moved the row to 2 publishes them
+          if (applied && status == 2 && currentStatus != 2 && !rootOwnedByLp) {
+            logger.info(ctx, s"viewer.rollup: node completed | user=$userId course=$nodeId batch=$nodeCtx")
+            publishCompletionEvents(userId, nodeId, nodeCtx, ctx)
+            creditCompetencies(userId, nodeId, nodeCtx, isLpRoot, ctx)
+          }
         }
       }
+    }
+    // Nodes whose leaves are ALL complete, taken straight from the hierarchy rollup.
+    //
+    // WHY NOT JUST THE LOOP ABOVE: that only sees a node when a `user_enrolments` row exists at
+    // `<rootBatch>:<courseId>`. The child-batch fan-out that would create those rows is a deferred
+    // Learning-Path feature, so for an LP-nested course there is usually no row - the node never
+    // entered `completedNow`, `LpProgressionEngine.creditCompleted` got an empty set, and nothing
+    // was credited until the whole PATH finished, at which point every skill landed at once from
+    // the root. A learner who finished two courses and stopped had nothing recorded at all.
+    //
+    // `nodeProgress` is computed from the published hierarchy and the content status the rollup
+    // already reads, so it knows a course is finished whether or not anyone enrolled into it.
+    // Re-crediting on later passes is harmless: completion evidence is idempotent per source
+    // (CompetencyLedger.append).
+    val completedByProgress = nodeProgress.collect {
+      case (nodeId, (done, requiredLeaves))
+        if requiredLeaves.nonEmpty &&
+           activityAggUtil.getCompletionStatus(done, requiredLeaves.size) == 2 => nodeId
+    }.toSet
+
+    val union = (completedNow ++ completedByProgress).toSet
+    // Diagnostic: per-course crediting depends entirely on this set. `fromRows` is what the
+    // enrolment-row loop saw; `fromProgress` is the hierarchy-derived fallback. If fromProgress is
+    // empty while courses are visibly complete, nodeProgress is not carrying them.
+    logger.info(ctx, s"viewer.rollup: completedNow | user=$userId root=$rootId " +
+      s"fromRows=[${completedNow.mkString(",")}] fromProgress=[${completedByProgress.mkString(",")}] " +
+      s"nodeProgress=[${nodeProgress.map { case (n, (d, l)) => s"$n:$d/${l.size}" }.mkString(",")}]")
+    union
+  }
+
+  /**
+   * Credits a standalone course's tagged competencies. LP-nested courses are credited by
+   * LpProgressionEngine, which also has the LP's framework and its question sets.
+   */
+  private def creditCompetencies(userId: String, nodeId: String, nodeBatchId: String,
+                                 isLpRoot: Boolean, ctx: RequestContext): Unit = {
+    if (isLpRoot) return
+    try {
+      lpProgression.competencyService.frameworkOf(nodeId, ctx).foreach { fw =>
+        lpProgression.competencyService.onNodeCompleted(userId, fw, nodeId, nodeBatchId,
+          isRoot = false, System.currentTimeMillis(), ctx)
+      }
+    } catch {
+      case ex: Exception =>
+        logger.error(ctx, s"viewer.rollup: competency credit failed | user=$userId course=$nodeId", ex)
     }
   }
 
@@ -361,23 +450,22 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
       .asInstanceOf[util.List[util.Map[String, AnyRef]]]
   }
 
-  /** Per-user optional_nodes from user_enrolments (empty for strict policy). */
-  private def readOptionalNodes(userId: String, courseId: String, batchId: String, ctx: RequestContext): List[String] = {
-    val filters = new util.HashMap[String, AnyRef]() {{
-      put("userid", userId)
-      put("courseid", courseId)
-      if (batchId != null) put("batchid", batchId)
-    }}
-    val response = cassandraOperation.getRecords(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName,
+  private def readEnrolments(userId: String, ctx: RequestContext): List[util.Map[String, AnyRef]] = {
+    val filters = new util.HashMap[String, AnyRef]() {{ put("userid", userId) }}
+    cassandraOperation.getRecords(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName,
       filters.asInstanceOf[util.Map[String, AnyRef]], null, ctx)
-    val rows = response.getResult.getOrDefault(JsonKey.RESPONSE, new util.ArrayList[util.Map[String, AnyRef]])
-      .asInstanceOf[util.List[util.Map[String, AnyRef]]]
-    if (CollectionUtils.isNotEmpty(rows)) {
-      Option(rows.get(0).get("optional_nodes"))
-        .map(_.asInstanceOf[util.Collection[String]].asScala.toList)
-        .getOrElse(List())
-    } else List()
+      .getResult.getOrDefault(JsonKey.RESPONSE, new util.ArrayList[util.Map[String, AnyRef]])
+      .asInstanceOf[util.List[util.Map[String, AnyRef]]].asScala.toList
   }
+
+  /** Per-user optional_nodes of the root enrolment (empty for strict policy). */
+  private def optionalNodesOf(enrolRows: List[util.Map[String, AnyRef]], courseId: String, batchId: String): List[String] =
+    enrolRows.find(r => r.get("courseId") == courseId && (batchId == null || r.get("batchId") == batchId))
+      .flatMap(r => Option(r.get("optional_nodes")))
+      .map(_.asInstanceOf[util.Collection[String]].asScala.toList)
+      .getOrElse(List())
+
+  private def intOf(v: AnyRef): Int = Option(v).map(_.asInstanceOf[Number].intValue()).getOrElse(0)
 
   // for tests
   def configure(ops: CassandraOperation, hru: HierarchyRelationsUtil): ViewerAggregatorActor = {
@@ -386,11 +474,14 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
 }
 
 object ViewerAggregatorActor {
-  // merge fresh per-leaf statuses into the existing contentstatus map (updateRecordV2 overwrites the whole column); fresh wins on conflict
-  private[actor] def mergeContentStatus(existing: AnyRef, fresh: Map[String, AnyRef]): java.util.Map[String, AnyRef] = {
-    val merged = new java.util.HashMap[String, AnyRef]()
-    Option(existing).foreach(m => merged.putAll(m.asInstanceOf[java.util.Map[String, AnyRef]]))
-    fresh.foreach { case (k, v) => merged.put(k, v) }
-    merged
+  // contentstatus entries to append: leaves the stored map lacks or holds at a lower status
+  private[actor] def contentStatusDelta(existing: AnyRef, fresh: Map[String, AnyRef]): java.util.Map[String, AnyRef] = {
+    val stored = Option(existing).map(_.asInstanceOf[java.util.Map[String, AnyRef]]).getOrElse(java.util.Collections.emptyMap[String, AnyRef]())
+    val delta = new java.util.HashMap[String, AnyRef]()
+    fresh.foreach { case (k, v) =>
+      val old = stored.get(k)
+      if (old == null || v.asInstanceOf[Number].intValue() > old.asInstanceOf[Number].intValue()) delta.put(k, v)
+    }
+    delta
   }
 }

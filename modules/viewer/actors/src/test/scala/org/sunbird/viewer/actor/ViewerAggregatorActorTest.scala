@@ -58,6 +58,8 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
   "aggregate" should "early-return with no writes when there is no consumption" in {
     val ops = mock[CassandraOperation]
     val hru = mock[HierarchyRelationsUtil]
+    // not an LP (empty trackablenodes) -> the LP bootstrap branch is skipped
+    (hru.getTrackableNodes(_: String, _: RequestContext)).expects(*, *).returns(Nil)
     // readConsumption -> empty; must NOT reach batchUpdateWithPutAll / updateRecordV2
     (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
       .expects(*, *, *, *, *).returns(emptyRows)
@@ -65,26 +67,25 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
     result should not be null
   }
 
-  // C2: contentstatus is a full-column replace in updateRecordV2, so the rollup must MERGE freshly computed
-  // leaf statuses into the enrolment row's existing map — a root-keyed read that sees only some leaves must
-  // not wipe the others. Tests the extracted pure merge directly (the full rollup is an integration concern).
-  "mergeContentStatus" should "preserve existing leaves and add/overwrite the fresh ones" in {
+  // contentstatus is appended to (map + {delta}), so only leaves that are new or moved up are written
+  "contentStatusDelta" should "keep new and higher leaves only" in {
     val existing = new util.HashMap[String, AnyRef]() {{
-      put("leaf-a", Integer.valueOf(2)) // completed earlier, not in this pass
-      put("leaf-b", Integer.valueOf(1)) // in-progress, gets overwritten below
+      put("leaf-a", Integer.valueOf(2))
+      put("leaf-b", Integer.valueOf(1))
+      put("leaf-d", Integer.valueOf(2))
     }}
-    val fresh = Map[String, AnyRef]("leaf-b" -> Integer.valueOf(2), "leaf-c" -> Integer.valueOf(2))
-    val merged = ViewerAggregatorActor.mergeContentStatus(existing, fresh)
-    merged.get("leaf-a") shouldBe Integer.valueOf(2) // preserved (not clobbered)
-    merged.get("leaf-b") shouldBe Integer.valueOf(2) // fresh wins on conflict
-    merged.get("leaf-c") shouldBe Integer.valueOf(2) // added
-    merged.size() shouldBe 3
+    val fresh = Map[String, AnyRef]("leaf-a" -> Integer.valueOf(2), "leaf-b" -> Integer.valueOf(2),
+      "leaf-c" -> Integer.valueOf(1), "leaf-d" -> Integer.valueOf(1))
+    val delta = ViewerAggregatorActor.contentStatusDelta(existing, fresh)
+    delta.get("leaf-b") shouldBe Integer.valueOf(2)
+    delta.get("leaf-c") shouldBe Integer.valueOf(1)
+    delta.size() shouldBe 2
   }
 
-  "mergeContentStatus" should "tolerate a null existing map" in {
-    val merged = ViewerAggregatorActor.mergeContentStatus(null, Map[String, AnyRef]("leaf-a" -> Integer.valueOf(1)))
-    merged.get("leaf-a") shouldBe Integer.valueOf(1)
-    merged.size() shouldBe 1
+  it should "tolerate a null existing map" in {
+    val delta = ViewerAggregatorActor.contentStatusDelta(null, Map[String, AnyRef]("leaf-a" -> Integer.valueOf(1)))
+    delta.get("leaf-a") shouldBe Integer.valueOf(1)
+    delta.size() shouldBe 1
   }
 
   // --- Phase 2: NoContext rollup fans out from the collapsed trigger key to the user's real enrolments ---
@@ -117,6 +118,7 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
       (hru.getLeafNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List("leaf1", "leaf2")).anyNumberOfTimes()
       (hru.getAncestors(_: String, _: String, _: RequestContext)).expects("c1", "leaf1", *).returning(List("c1")).anyNumberOfTimes()
       (hru.getOptionalNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List()).anyNumberOfTimes()
+      (hru.getTrackableNodes(_: String, _: RequestContext)).expects(*, *).returning(Nil).anyNumberOfTimes()
       // enrolments: {userid} only -> one active top-level enrolment (c1, b1); {userid,courseid,batchid} -> optional_nodes read
       (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
         .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) =>
@@ -135,11 +137,11 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
       (ops.batchUpdateWithPutAll(_: String, _: String, _: util.List[util.Map[String, util.Map[String, AnyRef]]], _: RequestContext))
         .expects(*, *, *, *).returning(new Response()).anyNumberOfTimes()
       // ASSERTION: enrolment (c1,b1) -> progress=1, status=1 (leaf1 done of 2), and NO contentstatus column (content = resolve-on-read)
-      (ops.updateRecordV2(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: Boolean, _: RequestContext))
-        .expects(where { (_: String, _: String, sel: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], _: Boolean, _: RequestContext) =>
+      (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+        .expects(where { (_: String, _: String, sel: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], app: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext) =>
           sel.get("courseid") == "c1" && sel.get("batchid") == "b1" &&
-          upd.get("progress") == Integer.valueOf(1) && upd.get("status") == Integer.valueOf(1) && !upd.containsKey("contentstatus") })
-        .returning(new Response()).once()
+          upd.get("progress") == Integer.valueOf(1) && upd.get("status") == Integer.valueOf(1) && app.isEmpty })
+        .returning(true).once()
       val req = new Request; req.setOperation("aggregate")
       req.put("userId", "u1"); req.put("courseId", "leaf1"); req.put("batchId", "leaf1"); req.put("contentId", "leaf1")
       val result = callActor(req, Props(new ViewerAggregatorActor().configure(ops, hru)))
@@ -154,6 +156,7 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
       (hru.getLeafNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List("leaf1", "leaf2")).anyNumberOfTimes()
       (hru.getAncestors(_: String, _: String, _: RequestContext)).expects("c1", *, *).returning(List("c1")).anyNumberOfTimes()
       (hru.getOptionalNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List()).anyNumberOfTimes()
+      (hru.getTrackableNodes(_: String, _: RequestContext)).expects(*, *).returning(Nil).anyNumberOfTimes()
       // enrolments {userid} -> two active batches b1, b2 of c1
       (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
         .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) =>
@@ -170,14 +173,14 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
       (ops.batchUpdateWithPutAll(_: String, _: String, _: util.List[util.Map[String, util.Map[String, AnyRef]]], _: RequestContext))
         .expects(*, *, *, *).returning(new Response()).anyNumberOfTimes()
       // both batches get updated, each WITH a contentstatus map (collection = materialized)
-      (ops.updateRecordV2(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: Boolean, _: RequestContext))
-        .expects(where { (_: String, _: String, sel: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], _: Boolean, _: RequestContext) =>
-          sel.get("batchid") == "b1" && upd.containsKey("contentstatus") && upd.get("progress") == Integer.valueOf(1) })
-        .returning(new Response()).once()
-      (ops.updateRecordV2(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: Boolean, _: RequestContext))
-        .expects(where { (_: String, _: String, sel: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], _: Boolean, _: RequestContext) =>
-          sel.get("batchid") == "b2" && upd.containsKey("contentstatus") && upd.get("progress") == Integer.valueOf(1) })
-        .returning(new Response()).once()
+      (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+        .expects(where { (_: String, _: String, sel: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], app: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext) =>
+          sel.get("batchid") == "b1" && app.containsKey("contentstatus") && upd.get("progress") == Integer.valueOf(1) })
+        .returning(true).once()
+      (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+        .expects(where { (_: String, _: String, sel: util.Map[String, AnyRef], upd: util.Map[String, AnyRef], app: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext) =>
+          sel.get("batchid") == "b2" && app.containsKey("contentstatus") && upd.get("progress") == Integer.valueOf(1) })
+        .returning(true).once()
       val req = new Request; req.setOperation("aggregate")
       req.put("userId", "u1"); req.put("courseId", "c1"); req.put("batchId", "c1"); req.put("contentId", "leaf1")
       val result = callActor(req, Props(new ViewerAggregatorActor().configure(ops, hru)))
@@ -195,11 +198,61 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
         .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) =>
           f.containsKey("userid") && !f.containsKey("courseid") && !f.containsKey("collectionid") })
         .returning(rowsOf(enrol("c1", "b1", 2))).anyNumberOfTimes()
-      // NO updateRecordV2 / batchUpdateWithPutAll / leaf-read expectations -> any such call fails the strict mock (proves the guard skipped)
+      // NO updateRecordIf / batchUpdateWithPutAll / leaf-read expectations -> any such call fails the strict mock (proves the guard skipped)
       val req = new Request; req.setOperation("aggregate")
       req.put("userId", "u1"); req.put("courseId", "leaf1"); req.put("batchId", "leaf1"); req.put("contentId", "leaf1")
       val result = callActor(req, Props(new ViewerAggregatorActor().configure(ops, hru)))
       result should not be null
     }
+  }
+
+  // --- strict rollup enrolment writes: append-only contentstatus, unchanged rows skipped, completed rows guarded ---
+
+  private def strictEnrol(status: Int, progress: Int, pct: Int, contentStatus: (String, Int)*): util.Map[String, AnyRef] = {
+    val row = enrol("c1", "b1", status)
+    row.put("progress", Integer.valueOf(progress)); row.put("completionPercentage", Integer.valueOf(pct))
+    val cs = new util.HashMap[String, AnyRef](); contentStatus.foreach { case (k, v) => cs.put(k, Integer.valueOf(v)) }
+    row.put("contentStatus", cs); row
+  }
+
+  private def strictRollup(enrolRow: util.Map[String, AnyRef], consumed: (String, Int)*)(expectWrites: CassandraOperation => Unit): Unit =
+    withMode("strict", "content") {
+      val ops = mock[CassandraOperation]
+      val hru = mock[HierarchyRelationsUtil]
+      (hru.getLeafNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List("leaf1", "leaf2")).anyNumberOfTimes()
+      (hru.getAncestors(_: String, _: String, _: RequestContext)).expects("c1", *, *).returning(List("c1")).anyNumberOfTimes()
+      (hru.getOptionalNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List()).anyNumberOfTimes()
+      (hru.getTrackableNodes(_: String, _: RequestContext)).expects(*, *).returning(Nil).anyNumberOfTimes()
+      (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+        .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) => f.containsKey("collectionid") })
+        .returning(rowsOf(consumed.map { case (l, st) => uccLeaf(l, st) }: _*)).anyNumberOfTimes()
+      (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+        .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) =>
+          f.containsKey("userid") && !f.containsKey("collectionid") })
+        .returning(rowsOf(enrolRow)).once()
+      (ops.batchUpdateWithPutAll(_: String, _: String, _: util.List[util.Map[String, util.Map[String, AnyRef]]], _: RequestContext))
+        .expects(*, *, *, *).returning(new Response()).anyNumberOfTimes()
+      expectWrites(ops)
+      callActor(aggRequest("u1", "c1"), Props(new ViewerAggregatorActor().configure(ops, hru))) should not be null
+    }
+
+  "aggregate (strict)" should "read the enrolments once and append only the new leaf, guarded on status != 2" in {
+    strictRollup(strictEnrol(1, 1, 50, "leaf1" -> 2), "leaf1" -> 2, "leaf2" -> 1) { ops =>
+      (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+        .expects(where { (_: String, _: String, _: util.Map[String, AnyRef], upd: util.Map[String, AnyRef],
+          app: util.Map[String, util.Map[String, AnyRef]], cond: util.Map[String, AnyRef], _: RequestContext) =>
+          upd.isEmpty && app.get("contentstatus") == java.util.Collections.singletonMap("leaf2", Integer.valueOf(1)) &&
+          cond.get("status") == Integer.valueOf(2) })
+        .returning(true).once()
+    }
+  }
+
+  it should "not write an enrolment row when nothing changed" in {
+    // no updateRecordIf expectation -> a write fails the strict mock
+    strictRollup(strictEnrol(1, 1, 50, "leaf1" -> 2, "leaf2" -> 1), "leaf1" -> 2, "leaf2" -> 1) { _ => }
+  }
+
+  it should "never rewrite a completed enrolment (e.g. content added by a republish)" in {
+    strictRollup(strictEnrol(2, 2, 100, "leaf1" -> 2), "leaf1" -> 2) { _ => }
   }
 }
