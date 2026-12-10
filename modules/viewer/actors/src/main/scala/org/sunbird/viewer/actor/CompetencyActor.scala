@@ -117,30 +117,38 @@ class CompetencyActor extends BaseEnrolmentActor {
   private def gapRead(request: Request): Unit = {
     val ctx = request.getRequestContext
     val uid = userId(request)
-    val assignment = service.role(uid, ctx)
-    val frameworkId = str(request, "frameworkId").orElse(assignment.map(_.frameworkId)).getOrElse("")
+    val rows = service.roles(uid, ctx)
+    val requested = str(request, "frameworkId")
     val explicit = str(request, "role")
+    // with frameworkId only that framework is measured; without it, every framework the learner has roles in
+    val scope = requested.map(f => rows.filter(_.frameworkId == f)).getOrElse(rows)
+    val currentRow = scope.find(_.currentRole.isDefined)
+    val frameworkId = requested.orElse(currentRow.map(_.frameworkId)).orElse(rows.headOption.map(_.frameworkId)).getOrElse("")
 
     if (frameworkId.isEmpty) {
       logger.info(ctx, s"competency.api: gapRead no framework | user=$uid")
       reply("frameworkId" -> "", "current" -> null, "targets" -> new util.ArrayList[AnyRef]())
       return
     }
-    val current = explicit.orElse(assignment.flatMap(_.currentRole))
-    val targets = if (explicit.isDefined) Nil else assignment.map(_.targetRoles.toList.sorted).getOrElse(Nil)
+    val current: Option[(String, String)] = explicit.map(frameworkId -> _)
+      .orElse(currentRow.flatMap(r => r.currentRole.map(r.frameworkId -> _)))
+    val targets: List[(String, String)] =
+      if (explicit.isDefined) Nil
+      else scope.sortBy(_.frameworkId).flatMap(r => r.targetRoles.toList.sorted.map(r.frameworkId -> _))
 
-    logger.info(ctx, s"competency.api: gapRead | user=$uid current=${current.getOrElse("-")} " +
-      s"targets=[${targets.mkString(",")}]")
+    logger.info(ctx, s"competency.api: gapRead | user=$uid current=${current.map(_._2).getOrElse("-")} " +
+      s"targets=[${targets.map { case (f, r) => s"$f:$r" }.mkString(",")}]")
     reply(
       "frameworkId" -> frameworkId,
-      "current" -> current.map(r => roleGap(uid, frameworkId, r, ctx)).orNull,
-      "targets" -> targets.map(r => roleGap(uid, frameworkId, r, ctx)).asJava)
+      "current" -> current.map { case (f, r) => roleGap(uid, f, r, ctx) }.orNull,
+      "targets" -> targets.map { case (f, r) => roleGap(uid, f, r, ctx) }.asJava)
   }
 
   private def roleGap(uid: String, frameworkId: String, roleId: String,
                       ctx: RequestContext): util.Map[String, AnyRef] = {
     val m = new util.HashMap[String, AnyRef]()
     m.put("role", roleId)
+    m.put("frameworkId", frameworkId)
     val measured = service.gap(uid, frameworkId, roleId, ctx)
     // A role that does not resolve gets no readiness at all, never a 100 the client would show.
     m.put("resolved", java.lang.Boolean.valueOf(measured.isDefined))
@@ -169,18 +177,26 @@ class CompetencyActor extends BaseEnrolmentActor {
   private def recommend(request: Request): Unit = {
     val ctx = request.getRequestContext
     val uid = userId(request)
-    val assignment = service.role(uid, ctx)
-    val frameworkId = str(request, "frameworkId").orElse(assignment.map(_.frameworkId)).getOrElse("")
-    val roleId = str(request, "role")
-      .orElse(assignment.flatMap(_.targetRoles.toList.sorted.headOption))
-      .orElse(assignment.flatMap(_.currentRole)).getOrElse("")
+    val rows = service.roles(uid, ctx)
+    val requested = str(request, "frameworkId")
+    val scope = requested.map(f => rows.filter(_.frameworkId == f)).getOrElse(rows)
+    val currentFw = rows.find(_.currentRole.isDefined).map(_.frameworkId)
+    // a target in the current role's framework first, then any target, then the current role
+    val picked: Option[(String, String)] = str(request, "role") match {
+      case Some(r) => requested.orElse(currentFw).orElse(rows.headOption.map(_.frameworkId)).map(_ -> r)
+      case None =>
+        scope.sortBy(r => (!currentFw.contains(r.frameworkId), r.frameworkId))
+          .flatMap(r => r.targetRoles.toList.sorted.map(r.frameworkId -> _)).headOption
+          .orElse(scope.find(_.currentRole.isDefined).flatMap(r => r.currentRole.map(r.frameworkId -> _)))
+    }
+    val (frameworkId, roleId) = picked.getOrElse(("", ""))
     if (frameworkId.isEmpty || roleId.isEmpty) {
       reply("skills" -> new util.ArrayList[AnyRef](), "candidates" -> new util.ArrayList[AnyRef](),
         "role" -> "")
       return
     }
     val (codes, ranked) = service.recommend(uid, frameworkId, roleId, ctx)
-    logger.info(ctx, s"competency.api: recommend | user=$uid role=$roleId " +
+    logger.info(ctx, s"competency.api: recommend | user=$uid framework=$frameworkId role=$roleId " +
       s"outstanding=${codes.size} candidates=${ranked.size}")
     reply("skills" -> codes.asJava, "candidates" -> ranked.map(candidate).asJava,
       "role" -> roleId, "frameworkId" -> frameworkId)
@@ -233,18 +249,20 @@ class CompetencyActor extends BaseEnrolmentActor {
   private def roleUpdate(request: Request): Unit = {
     val ctx = request.getRequestContext
     val uid = userId(request)
-    val existing = service.role(uid, ctx)
-    val frameworkId = str(request, "frameworkId").orElse(existing.map(_.frameworkId))
+    val rows = service.roles(uid, ctx)
+    // without frameworkId: the current role's framework, else the learner's only framework
+    val frameworkId = str(request, "frameworkId")
+      .orElse(rows.find(_.currentRole.isDefined).map(_.frameworkId))
+      .orElse(if (rows.size == 1) Some(rows.head.frameworkId) else None)
       .getOrElse(throw new ProjectCommonException(
         ResponseCode.mandatoryParamsMissing,
         "Missing mandatory parameter: frameworkId",
         ResponseCode.CLIENT_ERROR.getResponseCode))
     val targets = Option(request.get("targetRoles")).collect {
       case l: util.List[_] => l.asScala.map(_.toString).filter(_.nonEmpty).toSet
-    }.getOrElse(existing.map(_.targetRoles).getOrElse(Set.empty))
-    // only a privileged caller may set the current role; the controller enforces that
-    val current = str(request, "currentRole").orElse(existing.flatMap(_.currentRole))
-    service.updateRole(RoleAssignment(uid, frameworkId, current, targets,
+    }.getOrElse(rows.find(_.frameworkId == frameworkId).map(_.targetRoles).getOrElse(Set.empty))
+    // only the privileged HRMS route can send currentRole; the learner route drops it
+    service.updateRole(RoleAssignment(uid, frameworkId, str(request, "currentRole"), targets,
       str(request, "source").getOrElse(RoleSource.SELF), System.currentTimeMillis()), ctx, str(request, "changedBy"))
     reply("status" -> "SUCCESS")
   }

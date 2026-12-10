@@ -9,9 +9,9 @@ Branch: `feat/competency-framework-design`. Controller: `CompetencyController` �
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/skill/profile/read` | Learner's held skills |
-| POST | `/v1/skill/gap/read` | Gap between held skills and assigned/target role |
+| POST | `/v1/skill/gap/read` | Gap for the current role and every target role, each entry with its `frameworkId`; `frameworkId` in the request limits it to one framework |
 | POST | `/v1/skill/recommend` | Content recommended to close the gap |
-| POST | `/v1/skill/role/update` | Learner sets own target roles |
+| POST | `/v1/skill/role/update` | Learner sets own target roles in one framework (`frameworkId`; defaults to the current role's framework, else the learner's only one) |
 | POST | `/v1/skill/coverage/read` | Skill coverage of a programme (authoring check) |
 | GET | `/v1/competency/role/list/:frameworkId` | Live roles → skill map and role names, from `role_skill` only (no Knowlg call); 404 when the framework has no roles |
 | POST | `/v1/skill/role/history` | Learner's own role assignment history, newest first |
@@ -53,7 +53,7 @@ Keyspace: `sunbird_courses`. Schema file: `modules/viewer/actors/src/main/resour
 |---|---|---|
 | `user_skill_evidence` | `((userid), skillid, evidenceid)` | Append-only evidence ledger (course, assessment, learning path, external). Only `revoked` is updated. A skill is held while it has a non-revoked row; the profile is computed from this table on read |
 | `role_skill` | `(framework_id, roleid, skillid)` | Role → required leaf skills (source of truth); `role_name`, `status`, `version`, `added_on` (when the skill was first required), `updated_on` (when the role last changed: skills added or removed, renamed, retired, reactivated; same on every row of a role) |
-| `user_role` | `(userid)` | Learner's `assigned_role` and `target_roles` per framework |
+| `user_role` | `((userid), framework_id)` | One row per learner per framework: `target_roles` for that framework, and `assigned_role` on at most one row (the learner's single current role) |
 | `user_role_history` | `((userid), changeid)` | Append-only log of `user_role` writes that changed the assignment: `assigned_role`, `target_roles`, `source`, `changed_by`, `changed_on`. `changeid` is `<zero-padded millis>:<uuid>`, newest first |
 
 ### Altered tables

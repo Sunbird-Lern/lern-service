@@ -112,56 +112,75 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
       .filter(e => e.sourceType == SourceType.ASSESSMENT && e.batchId == batchId && questionSetIds.contains(e.sourceId))
       .map(_.skillId).toSet
 
-  def role(userId: String, ctx: RequestContext): Option[RoleAssignment] =
-    dao.roleOf(userId, ctx)
+  /** A learner's role rows, one per framework; a row with no current role and no targets counts as absent. */
+  def roles(userId: String, ctx: RequestContext): List[RoleAssignment] =
+    dao.rolesOf(userId, ctx).filter(r => r.currentRole.isDefined || r.targetRoles.nonEmpty)
 
-  /**
-   * Writes a learner's current and target roles.
-   *
-   * Every role the assignment INTRODUCES must be live in the framework; an unknown code would be
-   * measured against nothing. A role the learner already holds is kept even if it has since been
-   * retired, so changing only the targets never fails on the current role.
-   */
-  def updateRole(a: RoleAssignment, ctx: RequestContext, changedBy: Option[String] = None): Unit = {
-    val existing = dao.roleOf(a.userId, ctx)
-    val held = existing.filter(_.frameworkId == a.frameworkId)
-      .map(e => e.currentRole.toSet ++ e.targetRoles).getOrElse(Set.empty)
-    requireLive(a.frameworkId, a.currentRole.toSet ++ a.targetRoles -- held, ctx)
-    dao.upsertRole(a, ctx)
-    recordAssignment(existing, a, changedBy, ctx)
-    logger.info(ctx, s"competency.role: set | user=${a.userId} current=${a.currentRole.getOrElse("-")} " +
-      s"targets=[${a.targetRoles.mkString(",")}] source=${a.source}")
+  /** The row holding the learner's current role, else their first row. */
+  def role(userId: String, ctx: RequestContext): Option[RoleAssignment] = {
+    val rows = roles(userId, ctx)
+    rows.filter(_.currentRole.isDefined).sortBy(-_.assignedOn).headOption.orElse(rows.headOption)
   }
 
-  /**
-   * Assigns a learner's CURRENT role - an organisational fact, not a preference.
-   *
-   * Distinct from `updateRole`, which the learner drives for their own target. The current role is
-   * what someone is accountable for today, so letting a learner set it would make readiness
-   * unreportable: an org cannot say "42% of our ICU nurses are ready" if nurses self-declare.
-   * Hence an admin path, stamped HRMS, with the learner's own `targetRoles` preserved untouched.
-   *
-   * The role must be live in the framework: an unknown one would leave a learner measured against
-   * requirements nobody authored.
-   */
+  /** Applies one framework's assignment: a given current role moves here, and the targets replace this framework's only. */
+  def updateRole(a: RoleAssignment, ctx: RequestContext, changedBy: Option[String] = None): Unit = {
+    val alreadyHere = dao.rolesOf(a.userId, ctx).exists(r => r.frameworkId == a.frameworkId && r.currentRole == a.currentRole)
+    // a current role already held here is kept even if retired since; only a new one is checked and moved
+    a.currentRole.filterNot(_ => alreadyHere).foreach(r => moveCurrent(a.userId, a.frameworkId, r, a.source, changedBy, ctx))
+    updateTargets(a.userId, a.frameworkId, a.targetRoles, changedBy, ctx)
+    logger.info(ctx, s"competency.role: set | user=${a.userId} framework=${a.frameworkId} " +
+      s"current=${a.currentRole.getOrElse("-")} targets=[${a.targetRoles.mkString(",")}]")
+  }
+
+  /** Assigns the learner's single current role, an organisational fact: it leaves any other framework, targets stay. */
   def assignRole(userId: String, frameworkId: String, role: String,
                  ctx: RequestContext, changedBy: Option[String] = None): RoleAssignment = {
-    requireLive(frameworkId, Set(role), ctx)
-
-    val existing = dao.roleOf(userId, ctx)
-    val next = RoleAssignment(
-      userId = userId,
-      frameworkId = frameworkId,
-      currentRole = Some(role),
-      // The learner's aspiration is theirs; an assignment must not silently clear it.
-      targetRoles = existing.map(_.targetRoles).getOrElse(Set.empty),
-      source = RoleSource.HRMS,
-      assignedOn = System.currentTimeMillis())
-    dao.upsertRole(next, ctx)
-    recordAssignment(existing, next, changedBy, ctx)
+    val next = moveCurrent(userId, frameworkId, role, RoleSource.HRMS, changedBy, ctx)
     logger.info(ctx, s"competency.role: assigned | user=$userId framework=$frameworkId role=$role")
     next
   }
+
+  private def moveCurrent(userId: String, frameworkId: String, role: String, source: String,
+                          changedBy: Option[String], ctx: RequestContext): RoleAssignment = {
+    requireLive(frameworkId, Set(role), ctx)
+    val rows = dao.rolesOf(userId, ctx)
+    val before = rows.find(_.frameworkId == frameworkId)
+    val others = rows.filter(r => r.frameworkId != frameworkId && r.currentRole.isDefined)
+    if (others.isEmpty && before.exists(b => b.currentRole.contains(role) && b.source == source)) return before.get
+    val at = System.currentTimeMillis()
+    dao.moveCurrentRole(userId, frameworkId, role, source, at, others.map(_.frameworkId), ctx)
+    val next = RoleAssignment(userId, frameworkId, Some(role), before.map(_.targetRoles).getOrElse(Set.empty), source, at)
+    recordAssignment(before, next, changedBy, ctx)
+    others.foreach { o =>
+      val cleared = o.copy(currentRole = None, assignedOn = 0L)
+      recordAssignment(Some(o), cleared, changedBy, ctx)
+      if (cleared.targetRoles.isEmpty) dropRow(userId, o.frameworkId, ctx)
+    }
+    next
+  }
+
+  /** Replaces one framework's targets; new ones must be live there, ones already held there are kept even if retired. */
+  def updateTargets(userId: String, frameworkId: String, targets: Set[String], changedBy: Option[String],
+                    ctx: RequestContext): Unit = {
+    val before = dao.rolesOf(userId, ctx).find(_.frameworkId == frameworkId)
+    val held = before.map(b => b.currentRole.toSet ++ b.targetRoles).getOrElse(Set.empty)
+    requireLive(frameworkId, targets -- held, ctx)
+    if (before.map(_.targetRoles == targets).getOrElse(targets.isEmpty)) return
+    // the row holding the current role keeps its source; a targets-only row is the learner's own
+    val keptSource = before.filter(_.currentRole.isDefined).map(_.source)
+    dao.writeTargets(userId, frameworkId, targets, if (keptSource.isDefined) None else Some(RoleSource.SELF), ctx)
+    val after = RoleAssignment(userId, frameworkId, before.flatMap(_.currentRole), targets,
+      keptSource.getOrElse(RoleSource.SELF), before.map(_.assignedOn).getOrElse(0L))
+    recordAssignment(before, after, changedBy, ctx)
+    if (after.currentRole.isEmpty && targets.isEmpty) dropRow(userId, frameworkId, ctx)
+  }
+
+  // best effort: reads already skip a row with no current role and no targets
+  private def dropRow(userId: String, frameworkId: String, ctx: RequestContext): Unit =
+    try dao.deleteRole(userId, frameworkId, ctx)
+    catch {
+      case e: Exception => logger.error(ctx, s"competency.role: empty row not removed | user=$userId framework=$frameworkId", e)
+    }
 
   /**
    * Rejects any role not live in the framework. Reads the table, not the cached framework, so a

@@ -97,8 +97,8 @@ CREATE TABLE IF NOT EXISTS sunbird_courses.user_role (
     target_roles  set<text>,
     source        text,           // HRMS | PROFILE | SELF
     assigned_on   timestamp,
-    PRIMARY KEY (userid)
-);
+    PRIMARY KEY ((userid), framework_id)
+) WITH transactions = {'enabled': 'true'};
 
 // Append-only log of user_role writes; one row per write that changed the assignment.
 CREATE TABLE IF NOT EXISTS sunbird_courses.user_role_history (

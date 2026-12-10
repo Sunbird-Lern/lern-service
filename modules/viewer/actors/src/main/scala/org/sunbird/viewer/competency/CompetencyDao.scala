@@ -59,28 +59,55 @@ class CompetencyDao(cassandra: CassandraOperation, keyspace: String) {
 
   // ---- role assignment ------------------------------------------------------------------------
 
-  def roleOf(userId: String, ctx: RequestContext): Option[RoleAssignment] =
-    read(ROLE_TABLE, Map("userid" -> userId), ctx).headOption.map { r =>
+  /** Every user_role row of a learner, one per framework. */
+  def rolesOf(userId: String, ctx: RequestContext): List[RoleAssignment] =
+    read(ROLE_TABLE, Map("userid" -> userId), ctx).map { r =>
       RoleAssignment(
         userId = userId,
         frameworkId = get(r, "framework_id").getOrElse(""),
         currentRole = get(r, "assigned_role"),
-        targetRoles = Option(r.get("target_roles"))
-          .map(_.asInstanceOf[util.Collection[String]].asScala.toSet).getOrElse(Set.empty),
+        targetRoles = setOf(r, "target_roles"),
         source = get(r, "source").getOrElse(""),
         assignedOn = dateOf(r, "assigned_on").getOrElse(0L))
     }
 
-  def upsertRole(a: RoleAssignment, ctx: RequestContext): Unit = {
+  // one logged batch, so a learner never holds two current roles; only these columns are written, targets stay
+  def moveCurrentRole(userId: String, frameworkId: String, role: String, source: String, at: Long,
+                      clearFrom: List[String], ctx: RequestContext): Unit = {
+    val to = new util.HashMap[String, AnyRef]()
+    to.put("userid", userId)
+    to.put("framework_id", frameworkId)
+    to.put("assigned_role", role)
+    to.put("source", source)
+    to.put("assigned_on", new util.Date(at))
+    val cleared = clearFrom.map { fw =>
+      val m = new util.HashMap[String, AnyRef]()
+      m.put("userid", userId)
+      m.put("framework_id", fw)
+      m.put("assigned_role", null)
+      m.put("assigned_on", null)
+      m.asInstanceOf[util.Map[String, AnyRef]]
+    }
+    cassandra.batchInsertLogged(keyspace, ROLE_TABLE, (to.asInstanceOf[util.Map[String, AnyRef]] :: cleared).asJava, ctx)
+  }
+
+  // writes one framework's targets only, so it never touches the current role
+  def writeTargets(userId: String, frameworkId: String, targets: Set[String], source: Option[String],
+                   ctx: RequestContext): Unit = {
     val row = new util.HashMap[String, AnyRef]()
-    row.put("userid", a.userId)
-    row.put("framework_id", a.frameworkId)
-    a.currentRole.foreach(v => row.put("assigned_role", v))
-    // Always written: an empty set is how a learner clears their targets.
-    row.put("target_roles", a.targetRoles.asJava)
-    row.put("source", a.source)
-    row.put("assigned_on", new util.Date(if (a.assignedOn > 0) a.assignedOn else System.currentTimeMillis()))
+    row.put("userid", userId)
+    row.put("framework_id", frameworkId)
+    // an empty set is how a learner clears their targets
+    row.put("target_roles", targets.asJava)
+    source.foreach(v => row.put("source", v))
     cassandra.insertRecord(keyspace, ROLE_TABLE, row.asInstanceOf[util.Map[String, AnyRef]], ctx)
+  }
+
+  def deleteRole(userId: String, frameworkId: String, ctx: RequestContext): Unit = {
+    val key = new util.HashMap[String, String]()
+    key.put("userid", userId)
+    key.put("framework_id", frameworkId)
+    cassandra.deleteRecord(keyspace, ROLE_TABLE, key, ctx)
   }
 
   // ---- role requirements ----------------------------------------------------------------------

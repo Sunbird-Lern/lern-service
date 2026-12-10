@@ -32,7 +32,7 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
   /** Primary key columns per table, so an insert overwrites the row Cassandra would. */
   private val keys = Map(
     "role_skill" -> List("framework_id", "roleid", "skillid"),
-    "user_role" -> List("userid"),
+    "user_role" -> List("userid", "framework_id"),
     "user_skill_evidence" -> List("userid", "skillid", "evidenceid"),
     "user_role_history" -> List("userid", "changeid"))
 
@@ -332,13 +332,14 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
     statusOf(s, "nursing-officer") shouldBe RoleStatus.LIVE
   }
 
-  "updateRole" should "clear the target roles when given an empty set" in {
-    val (s, _) = newService()
+  "updateRole" should "clear the target roles when given an empty set, removing a row left empty" in {
+    val (s, store) = newService()
     s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
     s.updateRole(RoleAssignment(learner, fw, None, Set("staff-nurse-icu"), RoleSource.SELF, 0L), null)
 
     s.updateRole(RoleAssignment(learner, fw, None, Set.empty, RoleSource.SELF, 0L), null)
-    s.role(learner, null).map(_.targetRoles) shouldBe Some(Set.empty)
+    s.role(learner, null) shouldBe None
+    store.tables("user_role") shouldBe empty
   }
 
   // ---- role assignment history ------------------------------------------------------------------
@@ -352,7 +353,8 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
       null, changedBy = Some(learner))
 
     val h = s.roleAssignmentHistory(learner, null)
-    h.map(_.source) shouldBe List(RoleSource.SELF, RoleSource.HRMS)
+    // the row holding the current role keeps its HRMS source; changedBy tells the learner's edit apart
+    h.map(_.source) shouldBe List(RoleSource.HRMS, RoleSource.HRMS)
     h.map(_.changedBy) shouldBe List(Some(learner), Some("admin-1"))
     h.head.targetRoles shouldBe Set("charge-nurse")
     h.last.assignedRole shouldBe Some("staff-nurse-icu")
@@ -420,5 +422,97 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
     store.tables("role_skill").values.foreach(_.put("updated_on", old))
     s.roleRetire(fw, "staff-nurse-icu", null)
     roleSkillDates(store, "updated_on")("a") shouldBe old
+  }
+
+  // ---- one current role, target roles from any framework ----------------------------------------
+
+  private val fw2 = "fw_other"
+
+  private def rowsOf(store: InMemoryCassandra): Map[AnyRef, util.Map[String, AnyRef]] =
+    store.tables.get("user_role").map(_.values.map(r => r.get("framework_id") -> r).toMap).getOrElse(Map.empty)
+
+  "user_role" should "keep target roles in two frameworks independently" in {
+    val (s, _) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.roleUpsert(fw2, role("charge-nurse", "c"), null)
+    s.updateTargets(learner, fw, Set("staff-nurse-icu"), None, null)
+    s.updateTargets(learner, fw2, Set("charge-nurse"), None, null)
+
+    s.roles(learner, null).map(r => r.frameworkId -> r.targetRoles).toMap shouldBe
+      Map(fw -> Set("staff-nurse-icu"), fw2 -> Set("charge-nurse"))
+  }
+
+  it should "move the single current role to another framework and keep the old framework's targets" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.roleUpsert(fw, role("nursing-officer", "b"), null)
+    s.roleUpsert(fw2, role("charge-nurse", "c"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    s.updateTargets(learner, fw, Set("nursing-officer"), None, null)
+
+    s.assignRole(learner, fw2, "charge-nurse", null, changedBy = Some("admin-1"))
+
+    s.roles(learner, null).filter(_.currentRole.isDefined).map(r => r.frameworkId -> r.currentRole) shouldBe
+      List(fw2 -> Some("charge-nurse"))
+    rowsOf(store)(fw).get("assigned_on") shouldBe (null: AnyRef)
+    s.roles(learner, null).find(_.frameworkId == fw).map(_.targetRoles) shouldBe Some(Set("nursing-officer"))
+    s.roleAssignmentHistory(learner, null).take(2).map(h => h.frameworkId -> h.assignedRole).toSet shouldBe
+      Set(fw2 -> Some("charge-nurse"), fw -> None)
+  }
+
+  it should "remove the old framework's row when the current role leaves it with no targets" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.roleUpsert(fw2, role("charge-nurse", "c"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+
+    s.assignRole(learner, fw2, "charge-nurse", null)
+    rowsOf(store).keySet shouldBe Set(fw2)
+  }
+
+  it should "never touch the current role when the learner changes targets" in {
+    val (s, _) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.roleUpsert(fw2, role("charge-nurse", "c"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+
+    s.updateTargets(learner, fw2, Set("charge-nurse"), Some(learner), null)
+    s.updateTargets(learner, fw, Set.empty, Some(learner), null)
+
+    val current = s.roles(learner, null).filter(_.currentRole.isDefined)
+    current.map(r => (r.frameworkId, r.currentRole, r.source)) shouldBe
+      List((fw, Some("staff-nurse-icu"), RoleSource.HRMS))
+  }
+
+  it should "leave the current role where it was when the move fails" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.roleUpsert(fw2, role("charge-nurse", "c"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    store.failNthRow(1) // the move is one batch of two rows
+
+    an[Exception] should be thrownBy s.assignRole(learner, fw2, "charge-nurse", null)
+    s.roles(learner, null).map(r => r.frameworkId -> r.currentRole) shouldBe List(fw -> Some("staff-nurse-icu"))
+  }
+
+  it should "not rewrite an unchanged current role" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    val assignedOn = rowsOf(store)(fw).get("assigned_on")
+
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    rowsOf(store)(fw).get("assigned_on") shouldBe assignedOn
+  }
+
+  it should "treat a row with no current role and no targets as absent" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
+    s.assignRole(learner, fw, "staff-nurse-icu", null)
+    val empty = new util.HashMap[String, AnyRef]()
+    empty.put("userid", learner); empty.put("framework_id", fw2); empty.put("source", RoleSource.SELF)
+    store.tables("user_role").put(List(learner, fw2), empty)
+
+    s.roles(learner, null).map(_.frameworkId) shouldBe List(fw)
   }
 }

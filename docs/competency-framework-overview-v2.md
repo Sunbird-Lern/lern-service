@@ -120,7 +120,7 @@ All tables are in the `sunbird_courses` keyspace. The schema is in
 |---|---|---|---|
 | `user_skill_evidence` | New | Every reason a learner holds a skill: source, batch, score, date, revoked flag. The skill profile is computed from it | `userid`, `skillid`, `evidenceid` |
 | `role_skill` | New | What each role requires: one row per role and leaf skill, with name, status and version | `framework_id`, `roleid`, `skillid` |
-| `user_role` | New | A learner's framework, `assigned_role` and `target_roles` | `userid` |
+| `user_role` | New | One row per framework: target roles, and the single current role on one row | `userid`, `framework_id` |
 | `user_enrolments` | Two columns added | `optional_nodes`, `optionality_computed`: which courses were waived | - |
 
 Evidence rows are never deleted; revoking one sets a flag. A skill is held while it has at least
