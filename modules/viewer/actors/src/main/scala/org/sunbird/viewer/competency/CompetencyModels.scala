@@ -147,8 +147,9 @@ case class RoleDefinition(roleId: String, name: String, skills: Set[String],
  * to see it at write time - the alternative is a role that quietly requires less than intended.
  */
 case class RoleDiff(roleId: String, added: Set[String], removed: Set[String],
-                    unchanged: Set[String], rejected: Set[String], retired: Boolean = false) {
-  def changed: Boolean = added.nonEmpty || removed.nonEmpty || retired
+                    unchanged: Set[String], rejected: Set[String], retired: Boolean = false,
+                    reactivated: Boolean = false) {
+  def changed: Boolean = added.nonEmpty || removed.nonEmpty || retired || reactivated
 }
 
 /**

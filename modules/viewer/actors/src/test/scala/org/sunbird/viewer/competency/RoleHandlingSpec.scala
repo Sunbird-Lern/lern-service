@@ -324,6 +324,17 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
     statusOf(s, "staff-nurse-icu") shouldBe RoleStatus.LIVE
   }
 
+  it should "report a reactivation as a change, and a plain re-upsert of a live role as none" in {
+    val (s, _) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
+    s.roleRetire(fw, "staff-nurse-icu", null)
+
+    val back = s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null, reactivate = true)
+    (back.reactivated, back.changed) shouldBe (true, true)
+    val again = s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null, reactivate = true)
+    (again.reactivated, again.changed) shouldBe (false, false)
+  }
+
   "roleImport" should "not bring back a retired role named in an old matrix" in {
     val (s, _) = newService()
     s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)

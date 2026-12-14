@@ -84,6 +84,7 @@ object CompetencyResponses {
     m.put("rejected", d.rejected.toList.sorted.asJava)
     m.put("changed", java.lang.Boolean.valueOf(d.changed))
     if (d.retired) m.put("retired", java.lang.Boolean.TRUE)
+    if (d.reactivated) m.put("reactivated", java.lang.Boolean.TRUE)
     m
   }
 

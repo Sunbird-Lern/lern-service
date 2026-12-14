@@ -276,8 +276,14 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
   def coverage(collectionId: String, roleOverride: Option[String],
                ctx: RequestContext): CoverageReport = {
     val lp = lpPolicyUtil.lpMeta(collectionId, ctx)
+    if (!lp.loaded) throw new IllegalStateException(s"Could not read collection $collectionId; try again")
+    if (lp.competencyFramework.isEmpty)
+      throw new IllegalArgumentException(s"Collection $collectionId declares no competencyFramework")
     val m = metaWithRoles(lp.competencyFramework, ctx)
+    if (m.isEmpty) throw new IllegalArgumentException(s"Competency framework did not resolve: ${lp.competencyFramework}")
     val roleId = roleOverride.orElse(frameworkUtil.targetRoleOf(collectionId, ctx)).getOrElse("")
+    if (roleId.nonEmpty && !m.roleSkills.contains(roleId))
+      throw new IllegalArgumentException(s"No such role in framework ${lp.competencyFramework}: $roleId")
     val courses = lpPolicyUtil.coursesOf(lp)
     val skillsByCourse = claimsOf(courses, m, ctx)
     val taught = skillsByCourse.values.flatten.toSet
@@ -353,7 +359,7 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
       logger.info(ctx, s"competency.role: rejected non-leaf requirements | framework=$frameworkId " +
         s"role=${role.roleId} skills=[${d.rejected.toList.sorted.mkString(",")}]")
     invalidate(frameworkId, ctx)
-    d
+    d.copy(reactivated = retired && status == RoleStatus.LIVE)
   }
 
   /**

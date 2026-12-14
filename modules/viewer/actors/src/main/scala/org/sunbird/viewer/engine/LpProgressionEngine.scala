@@ -34,7 +34,7 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
 
     val meta = lpPolicyUtil.lpMeta(rootId, ctx)
     // Credit what just finished before deciding anything, so waiving sees the current profile.
-    try creditCompleted(userId, rootId, batchId, meta, completedNow, ctx)
+    try creditCompleted(userId, rootId, batchId, meta, completedNow.filter(trackable.contains), ctx)
     catch { case ex: Exception => logger.error(ctx, s"viewer.lp: crediting failed; progression continues | user=$userId root=$rootId", ex) }
 
     val levelByCourse = ProgressionPolicy.levelByCourse(trackable, ancestorsOf, rootId)

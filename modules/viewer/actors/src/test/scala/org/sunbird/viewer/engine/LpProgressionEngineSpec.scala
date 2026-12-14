@@ -349,4 +349,22 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     new LpProgressionEngine(ops, "ks", "user_enrolments", lp, disp, cert, new FailingCompetencyService(ops))
       .advance("uK", "lp", "bK", List("crsA"), Map(("lp", "bK") -> 0, ("crsA", "bK:crsA") -> 2), ancestorsOf, Set.empty, ctx)
   }
+
+  "advance (completed nodes)" should "credit only the LP's courses, never its units or levels" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+    val competency = new RecordingCompetencyService(ops)
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    strictMeta(lp, LpMeta("Strict", "fw", Map.empty[String, NodeMeta]))
+    (lp.questionSetsOf(_: String, _: LpMeta)).expects(*, *).returns(Nil).anyNumberOfTimes()
+    stubUpdate(ops)
+
+    new LpProgressionEngine(ops, "ks", "user_enrolments", lp, disp, cert, competency)
+      .advance("uN", "lp", "bN", trackable, Map(("lp", "bN") -> 0, ("crsA", "bN:crsA") -> 2), ancestorsOf, Set("crsA", "L1", "unit-1"), ctx)
+
+    competency.credited.toList shouldBe List(("fw", "crsA", "bN:crsA", false))
+  }
 }

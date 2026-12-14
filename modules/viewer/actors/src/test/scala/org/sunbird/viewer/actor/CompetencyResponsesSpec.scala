@@ -81,6 +81,9 @@ class CompetencyResponsesSpec extends AnyFlatSpec with Matchers {
     plain.get("changed") shouldBe java.lang.Boolean.TRUE
     CompetencyResponses.diffRow(RoleDiff("r1", Set.empty, Set.empty, Set.empty, Set.empty, retired = true))
       .get("retired") shouldBe java.lang.Boolean.TRUE
+    plain.containsKey("reactivated") shouldBe false
+    CompetencyResponses.diffRow(RoleDiff("r1", Set.empty, Set.empty, Set("a"), Set.empty, reactivated = true))
+      .get("reactivated") shouldBe java.lang.Boolean.TRUE
   }
 
   "roleRow" should "give updatedOn only once it is set" in {
