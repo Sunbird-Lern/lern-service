@@ -12,6 +12,7 @@ import org.apache.http.HeaderElementIterator;
 import org.apache.http.HttpEntity;
 import org.apache.http.NameValuePair;
 import org.apache.http.StatusLine;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.entity.UrlEncodedFormEntity;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpDelete;
@@ -143,6 +144,28 @@ public class HttpClientUtil {
       return "";
     } finally {
       closeResponse(response, requestContext, "GET");
+    }
+  }
+
+  /** POSTs with connect, pool and socket timeouts; returns the HTTP status, or -1 when the call fails. */
+  public static int postStatus(
+      String requestURL, String params, Map<String, String> headers, int timeoutMs, Object context) {
+    RequestContext requestContext = resolveContext(context);
+    CloseableHttpResponse response = null;
+    try {
+      HttpPost httpPost = new HttpPost(requestURL);
+      httpPost.setConfig(RequestConfig.custom().setConnectTimeout(timeoutMs)
+          .setConnectionRequestTimeout(timeoutMs).setSocketTimeout(timeoutMs).build());
+      if (MapUtils.isNotEmpty(headers)) headers.forEach(httpPost::addHeader);
+      httpPost.setEntity(new StringEntity(params, ContentType.APPLICATION_JSON));
+      response = httpclient.execute(httpPost);
+      EntityUtils.consumeQuietly(response.getEntity());
+      return response.getStatusLine().getStatusCode();
+    } catch (Exception ex) {
+      logger.error(requestContext, "HttpClientUtil:postStatus: POST failed for URL: " + requestURL, ex);
+      return -1;
+    } finally {
+      closeResponse(response, requestContext, "POST");
     }
   }
 

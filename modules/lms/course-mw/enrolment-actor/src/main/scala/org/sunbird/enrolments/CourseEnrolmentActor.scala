@@ -10,7 +10,6 @@ import org.sunbird.exception.ProjectCommonException
 import org.sunbird.response.Response
 import org.sunbird.common.ProjectUtil
 import org.sunbird.common.ProjectUtil.EnrolmentType
-import org.sunbird.http.HttpClientUtil
 import org.sunbird.common.PropertiesCache
 import org.sunbird.operations.lms.ActorOperations
 import org.sunbird.keys.JsonKey
@@ -136,12 +135,13 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
         } catch { case e: Throwable => logger.info(ctx, s"enrol: viewer hook skipped: ${e.getMessage}") }
     }
 
-    // distributed mode: the viewer service's private routes take the learner from the body (no user token to carry)
+    private lazy val viewerCall = ServiceCall(context.system)
+
+    // distributed mode: the viewer service's private routes take the learner from the body (no user token to carry).
+    // Fired off this actor's thread: the viewer may enrol back into this same pool while it handles the call.
     protected def postToViewer(path: String, userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
         val base = Option(ProjectUtil.getConfigValue("viewer_service_base_url")).filter(StringUtils.isNotBlank).getOrElse("http://viewer-service:9000")
-        val headers = new util.HashMap[String, String]() {{ put("Content-Type", "application/json") }}
-        HttpClientUtil.post(base + path, s"""{"request":{"userId":"$userId","courseId":"$courseId","batchId":"$batchId"}}""", headers, ctx)
-        logger.info(ctx, s"enrol: viewer call sent | path=$path user=$userId course=$courseId batch=$batchId")
+        viewerCall.fire(base + path, ServiceCall.learnerBody(userId, courseId, batchId), s"enrol: viewer call $path", ctx)
     }
 
     def unEnroll(request:Request): Unit = {
