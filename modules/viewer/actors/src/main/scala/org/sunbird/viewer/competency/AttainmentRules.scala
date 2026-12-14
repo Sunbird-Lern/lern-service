@@ -112,6 +112,7 @@ object AttainmentRules {
   def isDuplicate(existing: Seq[(String, String, String, Boolean)],
                   sourceType: String, sourceId: String, batchId: String): Boolean =
     sourceType != SourceType.EXTERNAL && existing.exists { case (t, id, b, revoked) =>
-      !revoked && t == sourceType && id == sourceId && b == batchId
+      // a revoked completion stays revoked; only an assessment retake, which is a new attempt, earns again
+      t == sourceType && id == sourceId && b == batchId && (!revoked || sourceType != SourceType.ASSESSMENT)
     }
 }

@@ -26,10 +26,16 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
               completedNow: Set[String], ctx: RequestContext): Unit = {
     val childBatchOf = (c: String) => batchId + ":" + c
     val courseComplete = (c: String) => status.get((c, childBatchOf(c))).contains(2)
+    // only a learner enrolled in the LP batch may progress through it or be enrolled into its courses
+    if (!status.contains((rootId, batchId))) {
+      logger.info(ctx, s"viewer.lp: not enrolled in the LP batch; skipping | user=$userId root=$rootId batch=$batchId")
+      return
+    }
 
     val meta = lpPolicyUtil.lpMeta(rootId, ctx)
     // Credit what just finished before deciding anything, so waiving sees the current profile.
-    creditCompleted(userId, rootId, batchId, meta, completedNow, ctx)
+    try creditCompleted(userId, rootId, batchId, meta, completedNow, ctx)
+    catch { case ex: Exception => logger.error(ctx, s"viewer.lp: crediting failed; progression continues | user=$userId root=$rootId", ex) }
 
     val levelByCourse = ProgressionPolicy.levelByCourse(trackable, ancestorsOf, rootId)
     if (!ensureOptionalityComputed(userId, rootId, batchId, trackable, levelByCourse, status, meta, ctx)) return
@@ -81,14 +87,20 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
       val fw = meta.competencyFramework
       // the skills the programme itself declares, credited once on the completion transition.
       // Credit before issuing, so the certificate attests what the learner holds afterwards.
-      if (fw.nonEmpty)
-        competencyService.onNodeCompleted(userId, fw, rootId, batchId,
-          isRoot = true, System.currentTimeMillis(), ctx)
-      if (fw.isEmpty) certificateUtil.publishCertificateIssueEvent(userId, rootId, batchId, ctx)
-      else {
-        val attested = competencyService.attestedSkills(userId, fw, trackable, ctx)
-        logger.info(ctx, s"viewer.lp: certificate attests ${attested.size} skills | user=$userId root=$rootId")
-        certificateUtil.publishSkillAwareCertificateIssueEvent(userId, rootId, batchId, attested, ctx)
+      // The root is already at 2, so a failure here must never stop the certificate.
+      val attested = if (fw.isEmpty) None else try {
+        competencyService.onNodeCompleted(userId, fw, rootId, batchId, isRoot = true, System.currentTimeMillis(), ctx)
+        Some(competencyService.attestedSkills(userId, fw, trackable, ctx))
+      } catch {
+        case ex: Exception =>
+          logger.error(ctx, s"viewer.lp: crediting the LP failed; issuing the certificate without skills | user=$userId root=$rootId", ex)
+          None
+      }
+      attested match {
+        case Some(skills) =>
+          logger.info(ctx, s"viewer.lp: certificate attests ${skills.size} skills | user=$userId root=$rootId")
+          certificateUtil.publishSkillAwareCertificateIssueEvent(userId, rootId, batchId, skills, ctx)
+        case None => certificateUtil.publishCertificateIssueEvent(userId, rootId, batchId, ctx)
       }
     }
   }
@@ -119,6 +131,11 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
                                         status: Map[(String, String), Int], meta: LpMeta,
                                         ctx: RequestContext): Boolean = {
     if (readOptionality(userId, rootId, batchId, ctx)._2) return true
+    // optionality is saved once and never recomputed, so never compute it from a failed metadata read
+    if (!meta.loaded) {
+      logger.warn(ctx, s"viewer.lp: LP metadata unavailable; retrying on the next event | user=$userId root=$rootId", null)
+      return false
+    }
     val policy = lpPolicyUtil.policyOf(meta)
     if (policy.equalsIgnoreCase("Strict") || trackable.isEmpty) {
       logger.info(ctx, s"viewer.lp: optionality computed(strict) optional=[] | user=$userId root=$rootId")
@@ -152,8 +169,13 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
       if (policy.equalsIgnoreCase("PriorLearning")) trackable.filter(completedCourses.contains).toSet
       else Set.empty[String]
     val assessmentCourses = lpPolicyUtil.assessmentFlags(trackable, meta).collect { case (c, true) => c }.toSet
+    val competencyMeta = if (adaptive) competencyService.meta(fw, ctx) else null
+    if (adaptive && competencyMeta.isEmpty) {
+      logger.warn(ctx, s"viewer.lp: competency framework $fw unavailable; retrying on the next event | user=$userId root=$rootId", null)
+      return false
+    }
     val skillsByCourse =
-      if (adaptive) competencyService.claimsOf(trackable, competencyService.meta(fw, ctx), ctx)
+      if (adaptive) competencyService.claimsOf(trackable, competencyMeta, ctx)
       else Map.empty[String, List[String]]
     logger.info(ctx, s"viewer.lp: optionality computing($policy) preAssess=${preAssessment.getOrElse("-")} " +
       s"held=${held.size} priorDone=${priorCompleted.size} | user=$userId root=$rootId")

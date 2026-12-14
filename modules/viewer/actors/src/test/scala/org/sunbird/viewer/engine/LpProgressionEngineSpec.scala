@@ -74,7 +74,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(LpMeta("Strict", "", Map.empty[String, NodeMeta])).anyNumberOfTimes()
     (lp.policyOf(_: LpMeta)).expects(*).returns("Strict").anyNumberOfTimes()
 
-    engineWith(ops, lp, disp, cert).advance("uA", "lp", "bA", trackable, Map.empty, ancestorsOf, Set.empty, ctx)
+    engineWith(ops, lp, disp, cert).advance("uA", "lp", "bA", trackable, Map(("lp", "bA") -> 0), ancestorsOf, Set.empty, ctx)
 
     disp.enrolled.toList shouldBe List(("uA", "crsA", "bA:crsA")) // first level's course only; crsB (L2) gated
   }
@@ -92,7 +92,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     (lp.policyOf(_: LpMeta)).expects(*).returns("Adaptive").anyNumberOfTimes()
     stubUpdate(ops)
 
-    engineWith(ops, lp, disp, cert).advance("uB", "lp", "bB", trackable, Map.empty, ancestorsOf, Set.empty, ctx)
+    engineWith(ops, lp, disp, cert).advance("uB", "lp", "bB", trackable, Map(("lp", "bB") -> 0), ancestorsOf, Set.empty, ctx)
 
     disp.enrolled.toList shouldBe List(("uB", "crsB", "bB:crsB")) // crsA waived -> next required course opens
   }
@@ -104,7 +104,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     val cert = mock[CertificateUtil]
     // single-course LP; the course is already complete in the snapshot -> root reaches 100%/status=2.
     val oneCourse = List("crsA")
-    val statusDone = Map(("crsA", "bD:crsA") -> 2) // root (lp,bD) absent -> currentStatus 0 -> cert fires once
+    val statusDone = Map(("crsA", "bD:crsA") -> 2, ("lp", "bD") -> 0) // root not yet complete -> cert fires once
     (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
       .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
     (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(LpMeta("Strict", "", Map.empty[String, NodeMeta])).anyNumberOfTimes()
@@ -130,7 +130,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     (lp.policyOf(_: LpMeta)).expects(*).returns("Adaptive").anyNumberOfTimes()
     (lp.isAssessmentCourse(_: String, _: LpMeta)).expects(*, *).returns(false).anyNumberOfTimes()
 
-    engineWith(ops, lp, disp, cert).advance("uC", "lp", "bC", trackable, Map.empty, ancestorsOf, Set.empty, ctx)
+    engineWith(ops, lp, disp, cert).advance("uC", "lp", "bC", trackable, Map(("lp", "bC") -> 0), ancestorsOf, Set.empty, ctx)
 
     disp.enrolled shouldBe empty // misconfigured Adaptive LP opens no course (no updateRecordV2 either)
   }
@@ -154,7 +154,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(LpMeta("Adaptive", "", Map.empty[String, NodeMeta])).anyNumberOfTimes()
     (lp.policyOf(_: LpMeta)).expects(*).returns("Adaptive").anyNumberOfTimes()
 
-    engineWith(ops, lp, disp, cert).advance("uW", "lp", "bW", trackable, Map.empty, ancestorsOf, Set.empty, ctx)
+    engineWith(ops, lp, disp, cert).advance("uW", "lp", "bW", trackable, Map(("lp", "bW") -> 0), ancestorsOf, Set.empty, ctx)
 
     val root = updates.find(_.containsKey("completionpercentage")).get // the writeRootProgress update
     root.get("progress") shouldBe Integer.valueOf(1)
@@ -177,7 +177,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
       .expects("uE", "lp", "bE", List("a"), *).once()
 
     new LpProgressionEngine(ops, "ks", "user_enrolments", lp, disp, cert, competency)
-      .advance("uE", "lp", "bE", List("crsA"), Map(("crsA", "bE:crsA") -> 2), ancestorsOf, Set.empty, ctx)
+      .advance("uE", "lp", "bE", List("crsA"), Map(("crsA", "bE:crsA") -> 2, ("lp", "bE") -> 0), ancestorsOf, Set.empty, ctx)
 
     competency.credited.toList shouldBe List(("fw", "lp", "bE", true))
   }
@@ -213,7 +213,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     stubUpdate(ops, rootApplied = false)
 
     new LpProgressionEngine(ops, "ks", "user_enrolments", lp, disp, cert, competency)
-      .advance("uG", "lp", "bG", List("crsA"), Map(("crsA", "bG:crsA") -> 2), ancestorsOf, Set.empty, ctx)
+      .advance("uG", "lp", "bG", List("crsA"), Map(("crsA", "bG:crsA") -> 2, ("lp", "bG") -> 0), ancestorsOf, Set.empty, ctx)
 
     competency.credited.filter(_._4) shouldBe empty
   }
@@ -251,7 +251,7 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     (lp.assessmentFlags(_: List[String], _: LpMeta)).expects(*, *).returns(Map("crsA" -> true, "crsB" -> false)).anyNumberOfTimes()
 
     new LpProgressionEngine(ops, "ks", "user_enrolments", lp, new FakeDispatcher, mock[CertificateUtil], competency)
-      .advance("uG", "lp", "bG", trackable, status, ancestorsOf, Set.empty, ctx)
+      .advance("uG", "lp", "bG", trackable, Map(("lp", "bG") -> 0) ++ status, ancestorsOf, Set.empty, ctx)
     (optional.headOption.getOrElse(fail("optionality was not written")), competency)
   }
 
@@ -277,5 +277,76 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
 
   it should "not waive on skills alone" in {
     adaptiveOptional(assessed = Set("s1"), policy = "PriorLearning", status = Map.empty)._1 shouldBe empty
+  }
+
+  /** Fails every skill credit, to show crediting can never block progression or the certificate. */
+  private class FailingCompetencyService(ops: CassandraOperation) extends CompetencyService(ops, "ks") {
+    override def onNodeCompleted(userId: String, frameworkId: String, nodeId: String, batchId: String,
+                                 isRoot: Boolean, completedOn: Long, ctx: RequestContext): Unit =
+      throw new RuntimeException("ledger down")
+  }
+
+  private def strictMeta(lp: LpPolicyUtil, meta: LpMeta): Unit = {
+    (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(meta).anyNumberOfTimes()
+    (lp.policyOf(_: LpMeta)).expects(*).returns("Strict").anyNumberOfTimes()
+    (lp.isAssessmentCourse(_: String, _: LpMeta)).expects(*, *).returns(false).anyNumberOfTimes()
+  }
+
+  "advance (not enrolled in the LP batch)" should "do nothing" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+
+    engineWith(ops, lp, disp, cert).advance("uX", "lp", "bX", trackable, Map(("crsA", "bX:crsA") -> 2), ancestorsOf, Set("crsA"), ctx)
+
+    disp.enrolled shouldBe empty
+  }
+
+  "advance (LP metadata unavailable)" should "not save optionality and open nothing" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    strictMeta(lp, LpMeta("Strict", "", Map.empty[String, NodeMeta], loaded = false))
+    (ops.updateRecordV2(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: Boolean, _: RequestContext))
+      .expects(*, *, *, *, *, *).never()
+
+    engineWith(ops, lp, disp, cert).advance("uM", "lp", "bM", trackable, Map(("lp", "bM") -> 0), ancestorsOf, Set.empty, ctx)
+
+    disp.enrolled shouldBe empty
+  }
+
+  "advance (skill crediting fails)" should "still open the next level" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    strictMeta(lp, LpMeta("Strict", "fw", Map.empty[String, NodeMeta]))
+    stubUpdate(ops)
+
+    new LpProgressionEngine(ops, "ks", "user_enrolments", lp, disp, cert, new FailingCompetencyService(ops))
+      .advance("uH", "lp", "bH", trackable, Map(("lp", "bH") -> 0, ("crsA", "bH:crsA") -> 2), ancestorsOf, Set("crsA"), ctx)
+
+    disp.enrolled.toList shouldBe List(("uH", "crsB", "bH:crsB"))
+  }
+
+  it should "still issue the certificate when the LP completes" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    strictMeta(lp, LpMeta("Strict", "fw", Map.empty[String, NodeMeta]))
+    stubUpdate(ops)
+    (cert.publishCertificateIssueEvent(_: String, _: String, _: String, _: RequestContext)).expects("uK", "lp", "bK", *).once()
+
+    new LpProgressionEngine(ops, "ks", "user_enrolments", lp, disp, cert, new FailingCompetencyService(ops))
+      .advance("uK", "lp", "bK", List("crsA"), Map(("lp", "bK") -> 0, ("crsA", "bK:crsA") -> 2), ancestorsOf, Set.empty, ctx)
   }
 }

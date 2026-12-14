@@ -199,14 +199,15 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
     cfg("content_service_base_url", "http://localhost:9000") +
       cfg("sunbird_competency_framework_read_api", "/competency-framework/v3/read") + "/" + id
 
-  private def post(url: String, body: String): String = {
+  // None on any failure, so a caller never caches an outage as "nothing found"
+  private def post(url: String, body: String): Option[String] = {
     val headers = new util.HashMap[String, String]() {{ put("Content-Type", "application/json") }}
     try {
       val r = HttpUtil.doPostRequest(url, body, headers)
-      if (r != null && r.getStatusCode == 200 && StringUtils.isNotBlank(r.getBody)) r.getBody
-      else { logger.warn(s"CompetencyFrameworkUtil: POST degraded status=${if (r != null) r.getStatusCode else -1} url=$url"); "{}" }
+      if (r != null && r.getStatusCode == 200 && StringUtils.isNotBlank(r.getBody)) Some(r.getBody)
+      else { logger.warn(s"CompetencyFrameworkUtil: POST degraded status=${if (r != null) r.getStatusCode else -1} url=$url"); None }
     } catch {
-      case ex: Exception => logger.warn(s"CompetencyFrameworkUtil: POST failed url=$url", ex); "{}"
+      case ex: Exception => logger.warn(s"CompetencyFrameworkUtil: POST failed url=$url", ex); None
     }
   }
 
@@ -218,12 +219,15 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
       case ex: Exception => logger.warn(s"CompetencyFrameworkUtil: GET failed url=$url", ex); "{}"
     }
 
-  private def searchByIds(ids: List[String], fields: List[String]): String = {
-    if (ids.isEmpty || fields.isEmpty) return "{}"
+  protected def searchByIds(ids: List[String], fields: List[String]): Option[String] = {
+    if (ids.isEmpty || fields.isEmpty) return Some("{}")
     val filters = new util.HashMap[String, AnyRef]() {{
       put("status", util.Arrays.asList("Live")); put("identifier", ids.asJava)
     }}
-    val request = new util.HashMap[String, AnyRef]() {{ put("filters", filters); put("fields", fields.asJava) }}
+    // without a limit search returns its default page size, silently dropping the rest of the ids
+    val request = new util.HashMap[String, AnyRef]() {{
+      put("filters", filters); put("fields", fields.asJava); put("limit", Integer.valueOf(ids.size))
+    }}
     post(searchUrl, mapper.writeValueAsString(new util.HashMap[String, AnyRef]() {{ put("request", request) }}))
   }
 
@@ -293,7 +297,7 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
     val now = System.currentTimeMillis()
     val hit = fwOfCollection.get(collectionId)
     if (hit != null && hit._1 > now) return Some(hit._2).filter(_.nonEmpty)
-    val json = searchByIds(List(collectionId), List("competencyFramework"))
+    val json = searchByIds(List(collectionId), List("competencyFramework")).getOrElse(return None)
     val fw = result(json).asScala.values.collect {
       case l: util.List[_] => l.asInstanceOf[util.List[util.Map[String, AnyRef]]].asScala
     }.flatten.toList.headOption
@@ -305,7 +309,7 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
   /** `targetRole` declared on a collection. Not cached: read once per coverage request. */
   def targetRoleOf(collectionId: String, ctx: RequestContext): Option[String] = {
     if (StringUtils.isBlank(collectionId)) return None
-    val json = searchByIds(List(collectionId), List("targetRole"))
+    val json = searchByIds(List(collectionId), List("targetRole")).getOrElse(return None)
     result(json).asScala.values.collect {
       case l: util.List[_] => l.asInstanceOf[util.List[util.Map[String, AnyRef]]].asScala
     }.flatten.toList.headOption.flatMap(r => str(r, "targetRole"))
@@ -332,9 +336,8 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
       put("fields", List("identifier", "name", "primaryCategory", skillField).asJava)
       put("limit", Integer.valueOf(cfg("competency_recommend_limit", "50").toInt))
     }}
-    val json = post(searchUrl,
-      mapper.writeValueAsString(new util.HashMap[String, AnyRef]() {{ put("request", request) }}))
-    parseCandidates(json, skillField)
+    post(searchUrl, mapper.writeValueAsString(new util.HashMap[String, AnyRef]() {{ put("request", request) }}))
+      .map(parseCandidates(_, skillField)).getOrElse(Nil)
   }
 
   /** Skill tags, read from `skillField`, for the given content ids (courses, question sets, questions). */
@@ -347,11 +350,13 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
       if (hit != null && hit._1 > now) Some(id -> hit._2) else None
     }.toMap
     val missing = wanted.filterNot(cached.contains)
-    val fetched =
-      if (missing.isEmpty) Map.empty[String, List[String]]
-      else parseClaims(searchByIds(missing, List(skillField, "primaryCategory")), skillField)
-    // negative-cache the misses too, so an untagged node is not searched again on every event
-    missing.foreach(id => claimCache.put(skillField + "|" + id, (now + metaTtl, fetched.getOrElse(id, Nil))))
+    val searched =
+      if (missing.isEmpty) Some(Map.empty[String, List[String]])
+      else searchByIds(missing, List(skillField, "primaryCategory")).map(parseClaims(_, skillField))
+    val fetched = searched.getOrElse(Map.empty[String, List[String]])
+    // negative-cache the misses too, so an untagged node is not searched again; but never a failed search
+    if (searched.isDefined)
+      missing.foreach(id => claimCache.put(skillField + "|" + id, (now + metaTtl, fetched.getOrElse(id, Nil))))
     (cached ++ fetched).filter(_._2.nonEmpty)
   }
 

@@ -107,8 +107,9 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
         val requestId = Option(request.getContext.get(JsonKey.REQUEST_ID)).map(_.toString).getOrElse("")
         if ("system".equals(requestId)) return
         if (!java.lang.Boolean.parseBoolean(ProjectUtil.getConfigValue("viewer_enabled"))) return
-        if (!HierarchyTrackableUtil.hasNestedTrackables(courseId, request.getRequestContext)) return
         try {
+            // runs after the enrol reply, so a failed read must stay inside this try
+            if (!HierarchyTrackableUtil.hasNestedTrackables(courseId, request.getRequestContext)) return
             if (!"distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))) {
                 val agg = new Request(); agg.setRequestContext(request.getRequestContext); agg.setOperation("aggregate")
                 agg.put(JsonKey.USER_ID, userId); agg.put("courseId", courseId); agg.put("batchId", batchId)

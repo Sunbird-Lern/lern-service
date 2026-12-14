@@ -200,9 +200,11 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
     AttainmentRules.isDuplicate(existing, "LEARNING_PATH", "do_course1", "b1") shouldBe false
   }
 
-  // A revoked row is not evidence any more; re-earning the course must be able to record it again.
-  it should "ignore a revoked row" in {
-    AttainmentRules.isDuplicate(Seq(("COURSE", "do_c", "b1", true)), "COURSE", "do_c", "b1") shouldBe false
+  // A revoked completion must not come back on the next rollup or reproject of the same batch.
+  it should "keep a revoked course or Learning Path revoked" in {
+    AttainmentRules.isDuplicate(Seq(("COURSE", "do_c", "b1", true)), "COURSE", "do_c", "b1") shouldBe true
+    AttainmentRules.isDuplicate(Seq(("LEARNING_PATH", "do_lp", "b", true)), "LEARNING_PATH", "do_lp", "b") shouldBe true
+    AttainmentRules.isDuplicate(Seq(("COURSE", "do_c", "b1", true)), "COURSE", "do_c", "b2") shouldBe false
   }
 
   // Held needs one live row; a second passing attempt of the same question set adds nothing.

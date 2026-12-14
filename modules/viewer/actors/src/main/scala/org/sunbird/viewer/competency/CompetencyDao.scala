@@ -241,6 +241,7 @@ object CompetencyDao {
     case "courseid" => "courseId"
     case "batchid" => "batchId"
     case "skillid" => "skillId"
+    case "completedon" => "completedOn"
     case other => other
   }
 
@@ -251,7 +252,7 @@ object CompetencyDao {
     Option(r.get(col)).collect { case n: Number => n.doubleValue() }
 
   private[competency] def dateOf(r: util.Map[String, AnyRef], col: String): Option[Long] =
-    Option(r.get(col)).collect { case d: util.Date => d.getTime }
+    Option(r.get(col)).orElse(Option(r.get(camel(col)))).collect { case d: util.Date => d.getTime }
 
   private def bool(r: util.Map[String, AnyRef], col: String): Boolean =
     Option(r.get(col)).collect { case b: java.lang.Boolean => b.booleanValue() }.getOrElse(false)

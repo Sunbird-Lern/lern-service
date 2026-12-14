@@ -129,6 +129,11 @@ class CompetencyLedger(dao: CompetencyDao,
    * `AttainmentRules.isDuplicate`.
    */
   private def append(snap: LedgerSnapshot, e: Evidence, ctx: RequestContext): Unit = {
+    // the same id means the same attempt replayed; writing it would overwrite the row, revoked or not
+    if (snap.ofSkill(e.skillId).exists(_.evidenceId == e.evidenceId)) {
+      logger.info(ctx, s"competency.ledger: append skip(existing row) | user=${e.userId} skill=${e.skillId} evidence=${e.evidenceId}")
+      return
+    }
     val already = AttainmentRules.isDuplicate(
       snap.ofSkill(e.skillId).map(x => (x.sourceType, x.sourceId, x.batchId, x.revoked)),
       e.sourceType, e.sourceId, e.batchId)
