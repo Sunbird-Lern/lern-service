@@ -86,13 +86,12 @@ object AttainmentRules {
   def transitions(before: Set[String], after: Set[String]): (Set[String], Set[String]) =
     (after.diff(before), before.diff(after))
 
-  /**
-   * Ledger id: time-ordered within a skill. Not idempotent on its own, since `occurredOn` is the
-   * moment of crediting for live completions; `isDuplicate` is what stops a replay.
-   */
+  // time-ordered; a name-based UUID keeps a replayed credit on one row, an external credential always gets a new one
   def evidenceId(occurredOn: Long, sourceType: String, sourceId: String, batchId: String): String = {
-    val digest = math.abs(s"$sourceType|$sourceId|$batchId".hashCode).toString
-    f"$occurredOn%019d:$digest"
+    val id =
+      if (sourceType == SourceType.EXTERNAL) java.util.UUID.randomUUID()
+      else java.util.UUID.nameUUIDFromBytes(s"$sourceType|$sourceId|$batchId".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    f"$occurredOn%019d:$id"
   }
 
   /**

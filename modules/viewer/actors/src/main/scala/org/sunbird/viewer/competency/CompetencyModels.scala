@@ -58,7 +58,6 @@ case class Evidence(userId: String,
                     score: Option[Double],
                     maxScore: Option[Double],
                     issuerId: Option[String],
-                    note: Option[String],
                     occurredOn: Long,
                     revoked: Boolean = false,
                     revokedReason: Option[String] = None)
@@ -135,11 +134,6 @@ object RoleSource {
 case class RoleIndex(skills: Map[String, Set[String]], retired: Set[String]) {
   def live: Set[String] = skills.keySet -- retired
 }
-
-/** One authored requirement row: role X requires leaf skill Y, in framework Z. */
-case class RoleSkillRow(frameworkId: String, roleId: String, skillId: String,
-                        roleName: String, status: String, version: Int, addedOn: Long,
-                        updatedOn: Long = 0L)
 
 /** A role as authored: its identity plus the full set of leaf skills it requires. */
 case class RoleDefinition(roleId: String, name: String, skills: Set[String],

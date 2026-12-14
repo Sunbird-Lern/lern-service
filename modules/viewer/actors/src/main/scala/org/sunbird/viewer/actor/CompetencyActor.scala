@@ -99,6 +99,7 @@ class CompetencyActor extends BaseEnrolmentActor {
         ev.issuerId.foreach(v => em.put("issuerId", v))
         em.put("occurredOn", new util.Date(ev.occurredOn))
         em.put("revoked", java.lang.Boolean.valueOf(ev.revoked))
+        ev.revokedReason.foreach(v => em.put("revokedReason", v))
         em
       }.asJava)
       m
@@ -276,7 +277,7 @@ class CompetencyActor extends BaseEnrolmentActor {
     val occurredOn = Option(request.get("occurredOn")).collect { case n: Number => n.longValue() }
       .getOrElse(System.currentTimeMillis())
     val ok = service.importExternal(uid, frameworkId, skillId, sourceId,
-      str(request, "issuerId"), str(request, "note"), occurredOn, ctx)
+      str(request, "issuerId"), occurredOn, ctx)
     if (!ok) throw new ProjectCommonException(
       ResponseCode.invalidRequestData,
       s"Unresolvable framework, or $skillId is not a leaf skill of it: framework=$frameworkId",

@@ -12,7 +12,7 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
       evidenceId = AttainmentRules.evidenceId(occurredOn, source, sourceId, "b1"),
       frameworkId = "fw_health_competency",
       sourceType = source, sourceId = sourceId, batchId = "b1",
-      score = None, maxScore = None, issuerId = None, note = None,
+      score = None, maxScore = None, issuerId = None,
       occurredOn = occurredOn, revoked = revoked)
 
   "fullMarks" should "hold when every question is at its maximum" in {
@@ -176,6 +176,16 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
     val early = AttainmentRules.evidenceId(999L, SourceType.COURSE, "x", "b")
     val late = AttainmentRules.evidenceId(1000L, SourceType.COURSE, "x", "b")
     early < late shouldBe true
+  }
+
+  it should "be the time and a UUID, with no short hash" in {
+    AttainmentRules.evidenceId(1700000000000L, SourceType.ASSESSMENT, "do_qs", "b1") should fullyMatch regex
+      "\\d{19}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  }
+
+  it should "never repeat for an external credential, so two imports for one skill both stay" in {
+    AttainmentRules.evidenceId(1L, SourceType.EXTERNAL, "external", "") should not be
+      AttainmentRules.evidenceId(1L, SourceType.EXTERNAL, "external", "")
   }
 
   "AttainmentRules.isDuplicate" should "spot the same course credited again" in {

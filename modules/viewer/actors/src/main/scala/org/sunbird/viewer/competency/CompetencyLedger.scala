@@ -42,7 +42,7 @@ class CompetencyLedger(dao: CompetencyDao,
         frameworkId = meta.frameworkId,
         sourceType = sourceType, sourceId = nodeId, batchId = batchId,
         score = None, maxScore = None,
-        issuerId = None, note = None, occurredOn = completedOn), ctx)
+        issuerId = None, occurredOn = completedOn), ctx)
       code
     }.toSet
   }
@@ -84,7 +84,7 @@ class CompetencyLedger(dao: CompetencyDao,
               sourceType = SourceType.ASSESSMENT, sourceId = qs, batchId = batchId,
               score = Some(qsForSkill.map(_.score).sum),
               maxScore = Some(qsForSkill.map(_.maxScore).sum),
-              issuerId = None, note = None, occurredOn = occurredOn), ctx)
+              issuerId = None, occurredOn = occurredOn), ctx)
             code
           }
         }
@@ -94,7 +94,7 @@ class CompetencyLedger(dao: CompetencyDao,
 
   /** Registers a credential earned outside the platform. */
   def importExternal(snap: LedgerSnapshot, meta: CompetencyMeta, skillId: String, sourceId: String,
-                     issuerId: Option[String], note: Option[String], occurredOn: Long,
+                     issuerId: Option[String], occurredOn: Long,
                      ctx: RequestContext): Option[String] = {
     if (meta.isEmpty) return None
     if (!meta.isLeaf(skillId)) {
@@ -107,7 +107,7 @@ class CompetencyLedger(dao: CompetencyDao,
       frameworkId = meta.frameworkId,
       sourceType = SourceType.EXTERNAL, sourceId = sourceId, batchId = "",
       score = None, maxScore = None,
-      issuerId = issuerId, note = note, occurredOn = occurredOn), ctx)
+      issuerId = issuerId, occurredOn = occurredOn), ctx)
     Some(skillId)
   }
 
