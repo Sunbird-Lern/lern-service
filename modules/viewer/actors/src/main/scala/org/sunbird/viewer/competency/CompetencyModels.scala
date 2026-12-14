@@ -164,6 +164,9 @@ object RoleStatus {
   val RETIRED = "RETIRED"
 }
 
+// What a gap read measures; each role is (frameworkId, roleId).
+case class GapScope(frameworkId: String, current: Option[(String, String)], targets: List[(String, String)])
+
 /** One recorded change to a learner's user_role row. */
 case class RoleAssignmentChange(userId: String, changeId: String, frameworkId: String,
                                 assignedRole: Option[String], targetRoles: Set[String], source: String,
