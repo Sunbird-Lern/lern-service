@@ -45,7 +45,7 @@ Learner and role-authoring routes are declared in both `modules/viewer/service/c
 
 ## DB Changes
 
-Keyspace: `sunbird_courses`. Schema file: `modules/viewer/actors/src/main/resources/competency.cql` (applied locally by `scripts/init-yugabyte.sh`; still to be ported to `sunbird-spark-installer`).
+Keyspace: `sunbird_courses`. Schema file: `scripts/sunbird-yugabyte-migrations/sunbird-lern/sunbird_courses.cql` in `sunbird-spark-installer`.
 
 ### New tables
 

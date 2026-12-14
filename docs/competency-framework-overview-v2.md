@@ -114,7 +114,7 @@ skill badge meaningful to an employer.
 ## Database changes
 
 All tables are in the `sunbird_courses` keyspace. The schema is in
-`modules/viewer/actors/src/main/resources/competency.cql`.
+`scripts/sunbird-yugabyte-migrations/sunbird-lern/sunbird_courses.cql` in `sunbird-spark-installer`.
 
 | Table | Change | Holds | Key |
 |---|---|---|---|
