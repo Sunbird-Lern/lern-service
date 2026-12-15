@@ -277,7 +277,9 @@ class ActivityAggregatorActor extends BaseEnrolmentActor {
                                          requestContext: RequestContext
                                        ): List[UserEnrolmentAgg] = {
     logger.info(requestContext, s"computeCourseAggregations: Computing course-level aggregation for courseId: $courseId")
-    val courseAggOpt = activityAggUtil.computeCourseActivityAgg(userConsumption, leafNodes, optionalNodes, requestContext)
+    // legacy (non-LP) path: a plain course has no child batches, so every node keeps the single batch context
+    val flatCtx: String => String = _ => "cb:" + userConsumption.batchId
+    val courseAggOpt = activityAggUtil.computeCourseActivityAgg(userConsumption, leafNodes, optionalNodes, flatCtx, requestContext)
     val courseAggs = if (courseAggOpt.nonEmpty) {
       logger.info(requestContext, s"computeCourseAggregations: Course aggregation computed successfully")
       List(courseAggOpt.get)
@@ -303,7 +305,7 @@ class ActivityAggregatorActor extends BaseEnrolmentActor {
         (collectionId, collectionLeafNodes)
       }).toMap
 
-      val moduleAggs = activityAggUtil.computeModuleActivityAgg(userConsumption, courseId, ancestors, collectionsWithLeafNodes, requestContext)
+      val moduleAggs = activityAggUtil.computeModuleActivityAgg(userConsumption, courseId, ancestors, collectionsWithLeafNodes, flatCtx, requestContext)
       logger.info(requestContext, s"computeCourseAggregations: Computed ${moduleAggs.size} module aggregations")
       courseAggs ++ moduleAggs
     } else {
@@ -330,10 +332,13 @@ class ActivityAggregatorActor extends BaseEnrolmentActor {
                                         requestContext: RequestContext
                                       ): Unit = {
     collectionProgressList.foreach { progress =>
-      val shouldUpdateProgress = if (filterCompletedEnrolments) {
-        val enrolmentStatus = getEnrolmentStatus(progress.userId, progress.courseId, progress.batchId, requestContext)
-        enrolmentStatus != 2
-      } else true
+      // no enrolment row: skip, so the update below can't create one (and publish its certificate)
+      val shouldUpdateProgress = getEnrolmentStatus(progress.userId, progress.courseId, progress.batchId, requestContext) match {
+        case None =>
+          logger.info(requestContext, s"updateCollectionProgress: no enrolment, skipping | userId: ${progress.userId}, courseId: ${progress.courseId}, batchId: ${progress.batchId}")
+          false
+        case Some(status) => !filterCompletedEnrolments || status != 2
+      }
 
       if (shouldUpdateProgress) {
         val updatedLeafNodes = leafNodes.diff(optionalNodes)
@@ -411,7 +416,8 @@ class ActivityAggregatorActor extends BaseEnrolmentActor {
     }
   }
 
-  private def getEnrolmentStatus(userId: String, courseId: String, batchId: String, requestContext: RequestContext): Int = {
+  // None when there is no enrolment: no row, or a row without `active` (created by an update, never enrolled)
+  private def getEnrolmentStatus(userId: String, courseId: String, batchId: String, requestContext: RequestContext): Option[Int] = {
     logger.info(requestContext, s"getEnrolmentStatus: Querying user_enrolments for userId: $userId, courseId: $courseId, batchId: $batchId")
     val selectMap = new util.HashMap[String, AnyRef]() {{
       put("userid", userId)
@@ -423,19 +429,19 @@ class ActivityAggregatorActor extends BaseEnrolmentActor {
     
     if (response != null && response.getResult != null) {
       val result = response.getResult.get(JsonKey.RESPONSE).asInstanceOf[util.List[util.Map[String, AnyRef]]]
-      if (!result.isEmpty) {
+      if (!result.isEmpty && result.get(0).get("active") != null) {
         val enrolment = result.get(0)
-        val status = enrolment.getOrDefault("status", 0.asInstanceOf[AnyRef]).asInstanceOf[Number].intValue()
+        val status = Option(enrolment.get("status")).map(_.asInstanceOf[Number].intValue()).getOrElse(0)
         logger.info(requestContext, s"getEnrolmentStatus: Found enrolment with status: $status")
-        return status
+        return Some(status)
       } else {
-        logger.info(requestContext, s"getEnrolmentStatus: No enrolment found, returning status 0")
+        logger.info(requestContext, s"getEnrolmentStatus: No enrolment found")
       }
     } else {
       logger.warn(requestContext, s"getEnrolmentStatus: Null response from Cassandra", null)
     }
     
-    0
+    None
   }
 
   private def getContentStatusFromDB(userId: String, courseId: String, batchId: String, requestContext: RequestContext): UserContentConsumption = {

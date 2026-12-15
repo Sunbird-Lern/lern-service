@@ -4,7 +4,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import com.datastax.driver.core.SimpleStatement;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -91,5 +94,47 @@ public class CassandraUtilTest {
     String processedMsg = CassandraUtil.processExceptionForUnknownIdentifier(e);
 
     assertNotNull(processedMsg);
+  }
+
+  @Test
+  public void testCreateConditionalUpdateQueryWithGuard() {
+    Map<String, Object> pk = new LinkedHashMap<>();
+    pk.put("userid", "u1");
+    pk.put("courseid", "c1");
+    Map<String, Object> set = new LinkedHashMap<>();
+    set.put("status", 2);
+    Map<String, Map<String, Object>> appends = new LinkedHashMap<>();
+    appends.put("contentstatus", Collections.singletonMap("leaf-b", 2));
+    Map<String, Object> guard = new LinkedHashMap<>();
+    guard.put("status", 2);
+    guard.put("active", null);
+    SimpleStatement stmt =
+        CassandraUtil.createConditionalUpdateQuery("ks", "user_enrolments", pk, set, appends, guard);
+
+    assertEquals(
+        "UPDATE ks.user_enrolments SET status = ?, contentstatus = contentstatus + ? "
+            + "WHERE userid = ? AND courseid = ? IF status != ? AND active != null",
+        stmt.getQueryString());
+    assertEquals(5, stmt.valuesCount());
+    assertEquals(
+        Arrays.asList(2, Collections.singletonMap("leaf-b", 2), "u1", "c1", 2),
+        Arrays.asList(stmt.getObject(0), stmt.getObject(1), stmt.getObject(2), stmt.getObject(3), stmt.getObject(4)));
+  }
+
+  @Test
+  public void testCreateConditionalUpdateQueryIfExistsOnly() {
+    SimpleStatement stmt =
+        CassandraUtil.createConditionalUpdateQuery(
+            "ks", "t", Collections.singletonMap("id", "1"), Collections.singletonMap("status", 1),
+            Collections.emptyMap(), Collections.emptyMap());
+
+    assertEquals("UPDATE ks.t SET status = ? WHERE id = ? IF EXISTS", stmt.getQueryString());
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void testCreateConditionalUpdateQueryRejectsNoAssignments() {
+    CassandraUtil.createConditionalUpdateQuery(
+        "ks", "t", Collections.singletonMap("id", "1"), Collections.emptyMap(),
+        Collections.emptyMap(), Collections.emptyMap());
   }
 }

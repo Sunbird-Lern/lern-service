@@ -218,8 +218,11 @@ class ContentConsumptionActor @Inject() (
                                 m
                             })
                             cassandraOperation.batchInsertLogged(consumptionDBInfo.getKeySpace, consumptionDBInfo.getTableName, contents, requestContext)
-                            val updateData = getLatestReadDetails(userId, batchId, contents)
-                            cassandraOperation.updateRecordV2(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, updateData._1, updateData._2, true, requestContext)
+                            // stamp only an existing enrolment: an update on a missing key would create a row nobody enrolled in
+                            if (hasEnrolment(userId, courseId, batchId, requestContext)) {
+                                val updateData = getLatestReadDetails(userId, courseId, batchId, contents)
+                                cassandraOperation.updateRecordV2(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, updateData._1, updateData._2, false, requestContext)
+                            } else logger.info(requestContext, s"ContentConsumptionActor: no enrolment, last-read not stamped | userId: $userId, courseId: $courseId, batchId: $batchId")
                             contentIds.map(id => responseMessage.put(id,JsonKey.SUCCESS))
                             val useActivityAggregator = ProjectUtil.getConfigValue("enable_activity_aggregator_actor")
                             if (StringUtils.isNotBlank(useActivityAggregator) && useActivityAggregator.equalsIgnoreCase("true")) {
@@ -386,7 +389,15 @@ class ContentConsumptionActor @Inject() (
         }
     }
 
-    def getLatestReadDetails(userId: String, batchId: String, contents: List[java.util.Map[String, AnyRef]]) = {
+    // an enrolment row always has `active`; a row without it was created by an update, not by enrolling
+    private def hasEnrolment(userId: String, courseId: String, batchId: String, requestContext: RequestContext): Boolean = {
+        val key = new java.util.HashMap[String, AnyRef]() {{ put("userid", userId); put("courseid", courseId); put("batchid", batchId) }}
+        val rows = cassandraOperation.getRecordByIdentifier(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, key, java.util.Arrays.asList("active"), requestContext)
+          .getResult.getOrDefault(JsonKey.RESPONSE, new java.util.ArrayList[java.util.Map[String, AnyRef]]).asInstanceOf[java.util.List[java.util.Map[String, AnyRef]]]
+        !rows.isEmpty && rows.get(0).get("active") != null
+    }
+
+    def getLatestReadDetails(userId: String, courseId: String, batchId: String, contents: List[java.util.Map[String, AnyRef]]) = {
        val lastAccessContent: java.util.Map[String, AnyRef] = contents.groupBy(x => x.getOrDefault(JsonKey.LAST_ACCESS_TIME_KEY, null).asInstanceOf[Date]).maxBy(_._1)._2.get(0)
        val updateMap = new java.util.HashMap[String, AnyRef] () {{
             put("lastreadcontentid", lastAccessContent.get(JsonKey.CONTENT_ID_KEY))
@@ -397,7 +408,7 @@ class ContentConsumptionActor @Inject() (
       val selectMap = new util.HashMap[String, AnyRef]() {{
         put("batchId", batchId)
         put("userId", userId)
-        put("courseId", lastAccessContent.get(JsonKey.COURSE_ID_KEY))
+        put("courseId", courseId)
       }}
       (selectMap, updateMap)
     }

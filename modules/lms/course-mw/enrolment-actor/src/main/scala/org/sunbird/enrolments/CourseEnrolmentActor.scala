@@ -10,6 +10,7 @@ import org.sunbird.exception.ProjectCommonException
 import org.sunbird.response.Response
 import org.sunbird.common.ProjectUtil
 import org.sunbird.common.ProjectUtil.EnrolmentType
+import org.sunbird.http.HttpClientUtil
 import org.sunbird.common.PropertiesCache
 import org.sunbird.operations.lms.ActorOperations
 import org.sunbird.keys.JsonKey
@@ -99,20 +100,47 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
         viewerEnrolHook(userId, courseId, batchId, request.getRequestContext)
         generateTelemetryAudit(userId, courseId, batchId, data, "enrol", JsonKey.CREATE, request.getContext)
         notifyUser(userId, batchData, JsonKey.ADD)
+        fireLpBootstrap(userId, courseId, batchId, request)
     }
 
-    // fire the viewer enrol hook (copy carry-forward / noContext recompute) after the enrol response; best-effort, non-blocking.
-    // Monolith transport (in-JVM actor); strict mode & viewer-disabled are no-ops. Distributed transport is a follow-up.
+    private def fireLpBootstrap(userId: String, courseId: String, batchId: String, request: Request): Unit = {
+        val requestId = Option(request.getContext.get(JsonKey.REQUEST_ID)).map(_.toString).getOrElse("")
+        if ("system".equals(requestId)) return
+        if (!java.lang.Boolean.parseBoolean(ProjectUtil.getConfigValue("viewer_enabled"))) return
+        if (!HierarchyTrackableUtil.hasNestedTrackables(courseId, request.getRequestContext)) return
+        try {
+            if (!"distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))) {
+                val agg = new Request(); agg.setRequestContext(request.getRequestContext); agg.setOperation("aggregate")
+                agg.put(JsonKey.USER_ID, userId); agg.put("courseId", courseId); agg.put("batchId", batchId)
+                context.actorSelection("/user/viewer-aggregator-actor").tell(agg, ActorRef.noSender)
+            } else postToViewer("/private/v1/view/agg", userId, courseId, batchId, request.getRequestContext)
+            logger.info(request.getRequestContext, s"enrol: LP bootstrap fired | user=$userId course=$courseId batch=$batchId")
+        } catch { case ex: Exception => logger.error(request.getRequestContext, s"enrol: LP bootstrap failed: ${ex.getMessage}", ex) }
+    }
+
+    // fire the viewer enrol hook (copy carry-forward / noContext recompute) after the enrol response; best-effort.
+    // Monolith: in-JVM actor; distributed: the viewer service's private route. strict mode & viewer-disabled are no-ops.
     private def viewerEnrolHook(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
         try {
             val mode = Option(ProjectUtil.getConfigValue("viewer_context_mode")).map(_.trim).getOrElse("strict")
             val enabled = "true".equalsIgnoreCase(ProjectUtil.getConfigValue("viewer_enabled"))
-            val monolith = !"distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))
-            if (!enabled || monolith == false || mode.isEmpty || mode == "strict") return
-            val body = new java.util.HashMap[String, AnyRef]() {{ put(JsonKey.USER_ID, userId); put("courseId", courseId); put("batchId", batchId) }}
-            val req = new Request(); req.setRequestContext(ctx); req.setOperation("enrolHook"); req.setRequest(body)
-            context.actorSelection("/user/viewer-aggregator-actor").tell(req, self)
+            if (!enabled || mode.isEmpty || mode == "strict") return
+            if ("distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))) {
+                postToViewer("/private/v1/view/enrol-hook", userId, courseId, batchId, ctx)
+            } else {
+                val body = new java.util.HashMap[String, AnyRef]() {{ put(JsonKey.USER_ID, userId); put("courseId", courseId); put("batchId", batchId) }}
+                val req = new Request(); req.setRequestContext(ctx); req.setOperation("enrolHook"); req.setRequest(body)
+                context.actorSelection("/user/viewer-aggregator-actor").tell(req, self)
+            }
         } catch { case e: Throwable => logger.info(ctx, s"enrol: viewer hook skipped: ${e.getMessage}") }
+    }
+
+    // distributed mode: the viewer service's private routes take the learner from the body (no user token to carry)
+    protected def postToViewer(path: String, userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
+        val base = Option(ProjectUtil.getConfigValue("viewer_service_base_url")).filter(StringUtils.isNotBlank).getOrElse("http://viewer-service:9000")
+        val headers = new util.HashMap[String, String]() {{ put("Content-Type", "application/json") }}
+        HttpClientUtil.post(base + path, s"""{"request":{"userId":"$userId","courseId":"$courseId","batchId":"$batchId"}}""", headers, ctx)
+        logger.info(ctx, s"enrol: viewer call sent | path=$path user=$userId course=$courseId batch=$batchId")
     }
 
     def unEnroll(request:Request): Unit = {

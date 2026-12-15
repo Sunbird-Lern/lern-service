@@ -218,6 +218,30 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     result should not be null
   }
 
+  it should "not rewrite status on an in-progress row (a concurrent viewEnd's 2 must survive)" in {
+    val ops = mock[CassandraOperation]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]](); rows.add(uccRow(1))
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(rowsWith(rows))
+    (ops.upsertRecord(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(where { (_: String, _: String, row: util.Map[String, AnyRef], _: RequestContext) => !row.containsKey("status") })
+      .returns(new Response()).once()
+    stubEnrolmentRead(ops, emptyRows)
+    callActor(viewRequest("viewUpdate"), Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+  }
+
+  it should "move a not-started row to status 1" in {
+    val ops = mock[CassandraOperation]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]](); rows.add(uccRow(0))
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(rowsWith(rows))
+    (ops.upsertRecord(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(where { (_: String, _: String, row: util.Map[String, AnyRef], _: RequestContext) => row.get("status") == Integer.valueOf(1) })
+      .returns(new Response()).once()
+    stubEnrolmentRead(ops, emptyRows)
+    callActor(viewRequest("viewUpdate"), Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+  }
+
   "viewEnd" should "write status=2 and trigger the aggregation" in {
     val ops = mock[CassandraOperation]
     // viewEnd reads the existing ucc row to merge viewcount/lastCompletedTime monotonically
