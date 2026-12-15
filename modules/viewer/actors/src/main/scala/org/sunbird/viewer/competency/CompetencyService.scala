@@ -67,12 +67,12 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
   }
 
   def importExternal(userId: String, frameworkId: String, skillId: String, sourceId: String,
-                     issuerId: Option[String], note: Option[String], occurredOn: Long,
+                     issuerId: Option[String], occurredOn: Long,
                      ctx: RequestContext): Boolean = {
     val m = meta(frameworkId, ctx)
     if (m.isEmpty) return false
     projector.recording(userId, ctx) { snap =>
-      ledger.importExternal(snap, m, skillId, sourceId, issuerId, note, occurredOn, ctx).toSet
+      ledger.importExternal(snap, m, skillId, sourceId, issuerId, occurredOn, ctx).toSet
     }.touched.nonEmpty
   }
 
@@ -276,8 +276,14 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
   def coverage(collectionId: String, roleOverride: Option[String],
                ctx: RequestContext): CoverageReport = {
     val lp = lpPolicyUtil.lpMeta(collectionId, ctx)
+    if (!lp.loaded) throw new IllegalStateException(s"Could not read collection $collectionId; try again")
+    if (lp.competencyFramework.isEmpty)
+      throw new IllegalArgumentException(s"Collection $collectionId declares no competencyFramework")
     val m = metaWithRoles(lp.competencyFramework, ctx)
+    if (m.isEmpty) throw new IllegalArgumentException(s"Competency framework did not resolve: ${lp.competencyFramework}")
     val roleId = roleOverride.orElse(frameworkUtil.targetRoleOf(collectionId, ctx)).getOrElse("")
+    if (roleId.nonEmpty && !m.roleSkills.contains(roleId))
+      throw new IllegalArgumentException(s"No such role in framework ${lp.competencyFramework}: $roleId")
     val courses = lpPolicyUtil.coursesOf(lp)
     val skillsByCourse = claimsOf(courses, m, ctx)
     val taught = skillsByCourse.values.flatten.toSet
@@ -314,18 +320,7 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
   /** Roles as authored, RETIRED included, so an admin can see what a learner-facing read hides. */
   def roleRead(frameworkId: String, roleId: Option[String],
                ctx: RequestContext): List[RoleDefinition] =
-    dao.roleRowsOf(frameworkId, ctx)
-      .filter(r => roleId.forall(_ == r.roleId))
-      .groupBy(_.roleId).toList
-      .map { case (role, rows) =>
-        RoleDefinition(
-          roleId = role,
-          name = rows.head.roleName,
-          skills = rows.map(_.skillId).toSet,
-          status = rows.head.status,
-          version = rows.map(_.version).max,
-          updatedOn = rows.map(_.updatedOn).max)
-      }.sortBy(_.roleId)
+    dao.rolesInFramework(frameworkId, ctx).filter(r => roleId.forall(_ == r.roleId)).sortBy(_.roleId)
 
   /**
    * Replaces one role's requirement set wholesale.
@@ -339,10 +334,6 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
    *
    * A retired role stays retired: editing its requirements, or re-importing an old matrix that
    * names it, must not quietly offer it to learners again. `reactivate` brings it back.
-   *
-   * The new rows are written before the removed ones are deleted, each in one batch. If the delete
-   * fails, the role briefly requires its old and new skills together until the write is retried;
-   * it never requires less than either.
    */
   def roleUpsert(frameworkId: String, role: RoleDefinition, ctx: RequestContext,
                  reactivate: Boolean = false): RoleDiff = {
@@ -351,30 +342,24 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
         s"Competency framework did not resolve: $frameworkId. Requirements cannot be validated, " +
           "so the write is rejected rather than stored unchecked."))
 
-    val existing = dao.roleRowsOf(frameworkId, ctx).filter(_.roleId == role.roleId)
-    val d = RoleAuthoring.diff(role.roleId, role.skills, existing.map(_.skillId).toSet, leaves)
+    val existing = dao.rolesInFramework(frameworkId, ctx).find(_.roleId == role.roleId)
+    val d = RoleAuthoring.diff(role.roleId, role.skills, existing.map(_.skills).getOrElse(Set.empty), leaves)
     requireSkills(frameworkId, List(d))
-    val version = RoleAuthoring.nextVersion(
-      if (existing.isEmpty) 0 else existing.map(_.version).max, d)
+    val version = RoleAuthoring.nextVersion(existing.map(_.version).getOrElse(0), d)
     val name = if (role.name.nonEmpty) role.name else role.roleId
     val retired = existing.exists(_.status == RoleStatus.RETIRED)
     val status = if (retired && !reactivate) RoleStatus.RETIRED else RoleStatus.LIVE
 
-    val addedOn = existing.map(r => r.skillId -> r.addedOn).toMap
-    val changed = d.added.nonEmpty || d.removed.nonEmpty || existing.exists(_.roleName != name) ||
+    val changed = d.added.nonEmpty || d.removed.nonEmpty || existing.exists(_.name != name) ||
       (retired && status == RoleStatus.LIVE)
-    // a new role always counts as changed, so existing is non-empty on the else branch
-    val updatedOn = if (changed) System.currentTimeMillis() else existing.map(_.updatedOn).max
-    // Unchanged rows are rewritten too, so a rename or a reactivation reaches every row of the role.
-    dao.writeRoleSkills((d.added ++ d.unchanged).toList.map(sk =>
-      RoleSkillRow(frameworkId, role.roleId, sk, name, status, version, addedOn.getOrElse(sk, 0L), updatedOn)), ctx)
-    dao.deleteRoleSkills(frameworkId, role.roleId, d.removed, ctx)
+    val updatedOn = existing.filterNot(_ => changed).map(_.updatedOn).getOrElse(System.currentTimeMillis())
+    dao.writeRole(frameworkId, RoleDefinition(role.roleId, name, d.added ++ d.unchanged, status, version, updatedOn), ctx)
 
     if (d.rejected.nonEmpty)
       logger.info(ctx, s"competency.role: rejected non-leaf requirements | framework=$frameworkId " +
         s"role=${role.roleId} skills=[${d.rejected.toList.sorted.mkString(",")}]")
     invalidate(frameworkId, ctx)
-    d
+    d.copy(reactivated = retired && status == RoleStatus.LIVE)
   }
 
   /**
@@ -385,13 +370,14 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
    * leave learning paths pointing at nothing.
    */
   def roleRetire(frameworkId: String, roleId: String, ctx: RequestContext): RoleDiff = {
-    val rows = dao.roleRowsOf(frameworkId, ctx).filter(_.roleId == roleId)
-    val now = System.currentTimeMillis()
-    val firstRetire = rows.exists(_.status != RoleStatus.RETIRED)
-    dao.writeRoleSkills(rows.map(r =>
-      r.copy(status = RoleStatus.RETIRED, updatedOn = if (firstRetire) now else r.updatedOn)), ctx)
+    val existing = dao.rolesInFramework(frameworkId, ctx).find(_.roleId == roleId)
+    existing.foreach { r =>
+      val firstRetire = r.status != RoleStatus.RETIRED
+      dao.writeRole(frameworkId,
+        r.copy(status = RoleStatus.RETIRED, updatedOn = if (firstRetire) System.currentTimeMillis() else r.updatedOn), ctx)
+    }
     invalidate(frameworkId, ctx)
-    RoleDiff(roleId, Set.empty, Set.empty, rows.map(_.skillId).toSet, Set.empty, retired = rows.nonEmpty)
+    RoleDiff(roleId, Set.empty, Set.empty, existing.map(_.skills).getOrElse(Set.empty), Set.empty, retired = existing.isDefined)
   }
 
   /**
@@ -409,10 +395,10 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
     val leaves = leavesOf(frameworkId, ctx).getOrElse(
       throw new IllegalArgumentException(
         s"Competency framework did not resolve: $frameworkId. Nothing was imported."))
-    val existing = dao.roleRowsOf(frameworkId, ctx).groupBy(_.roleId)
+    val existing = dao.rolesInFramework(frameworkId, ctx).map(r => r.roleId -> r.skills).toMap
 
     val diffs = roles.map(role => RoleAuthoring.diff(role.roleId, role.skills,
-      existing.getOrElse(role.roleId, Nil).map(_.skillId).toSet, leaves))
+      existing.getOrElse(role.roleId, Set.empty), leaves))
     // Checked across the whole matrix first, so one bad row writes nothing rather than half - and
     // before the dry-run branch, so a dry run refuses exactly what the real run would.
     requireSkills(frameworkId, diffs)
@@ -420,11 +406,7 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
     else roles.map(roleUpsert(frameworkId, _, ctx))
   }
 
-  /**
-   * Rejects a role left with no valid leaf skill. Applying it would delete every row of the role -
-   * a role exists only as rows - so a typo or a missing `skills` key would silently remove it.
-   * Retiring is the explicit way to stop using a role.
-   */
+  // a role with no valid leaf skill could never be met, so a typo or a missing `skills` must not empty it; retire instead
   private def requireSkills(frameworkId: String, diffs: List[RoleDiff]): Unit = {
     val empty = diffs.filter(d => (d.added ++ d.unchanged).isEmpty)
     if (empty.nonEmpty)

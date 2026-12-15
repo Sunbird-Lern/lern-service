@@ -43,6 +43,11 @@ class EvidenceSourceSpec extends AnyFlatSpec with Matchers {
         val r = new Response()
         r.put(JsonKey.RESPONSE, new util.ArrayList[util.Map[String, AnyRef]](found.asJava))
         r
+      case "updateRecordV2" =>
+        val select = args(2).asInstanceOf[util.Map[String, AnyRef]]
+        rows.get(List("userid", "skillid", "evidenceid").map(select.get))
+          .foreach(_.putAll(args(3).asInstanceOf[util.Map[String, AnyRef]]))
+        new Response()
       case other => throw new UnsupportedOperationException(s"not faked: $other")
     }
   }
@@ -90,5 +95,36 @@ class EvidenceSourceSpec extends AnyFlatSpec with Matchers {
     s.onNodeCompleted(learner, fw, "course-1", "batch-1:course-1", isRoot = false, 1000L, null)
 
     sources(store) shouldBe List(("c", SourceType.COURSE, "course-1", "batch-1:course-1"))
+  }
+
+  "a revoked completion" should "stay revoked when the completion is credited again later" in {
+    val (s, store) = newService()
+    s.onNodeCompleted(learner, fw, "course-1", "batch-1:course-1", isRoot = false, 1000L, null)
+    val id = store.rows.values.head.get("evidenceid").toString
+    s.revokeEvidence(learner, "c", id, "wrong mapping", null)
+    s.onNodeCompleted(learner, fw, "course-1", "batch-1:course-1", isRoot = false, 5000L, null)
+
+    store.rows.size shouldBe 1
+    s.heldSkills(learner, null) shouldBe Set.empty
+  }
+
+  it should "not be overwritten by a replay of the same credit" in {
+    val (s, store) = newService()
+    s.onNodeCompleted(learner, fw, "course-1", "batch-1:course-1", isRoot = false, 1000L, null)
+    val id = store.rows.values.head.get("evidenceid").toString
+    s.revokeEvidence(learner, "c", id, "wrong mapping", null)
+    s.onNodeCompleted(learner, fw, "course-1", "batch-1:course-1", isRoot = false, 1000L, null)
+
+    store.rows.values.head.get("revoked") shouldBe java.lang.Boolean.TRUE
+    store.rows.values.head.get("revoked_reason") shouldBe "wrong mapping"
+  }
+
+  it should "still be earned again in another batch" in {
+    val (s, _) = newService()
+    s.onNodeCompleted(learner, fw, "course-1", "batch-1:course-1", isRoot = false, 1000L, null)
+    s.revokeEvidence(learner, "c", s.profileWithEvidence(learner, null).head._2.head.evidenceId, "wrong", null)
+    s.onNodeCompleted(learner, fw, "course-1", "batch-2:course-1", isRoot = false, 2000L, null)
+
+    s.heldSkills(learner, null) shouldBe Set("c")
   }
 }

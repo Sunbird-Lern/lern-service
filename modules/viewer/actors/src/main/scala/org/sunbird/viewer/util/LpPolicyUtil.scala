@@ -19,7 +19,8 @@ case class NodeMeta(primaryCategory: String, childNodes: List[String])
  * Competency claims are not read here. They come from CompetencyFrameworkUtil, from the field named
  * by the competency framework's highest-index category.
  */
-case class LpMeta(policy: String, competencyFramework: String, nodes: Map[String, NodeMeta])
+// loaded is false when a search failed; such a meta must not drive any persisted decision
+case class LpMeta(policy: String, competencyFramework: String, nodes: Map[String, NodeMeta], loaded: Boolean = true)
 
 object LpPolicyUtil {
   private val mapper = new ObjectMapper()
@@ -94,7 +95,7 @@ object LpPolicyUtil {
 
   private def cachedMeta(k: String)(load: => LpMeta): LpMeta = {
     val now = System.currentTimeMillis(); val h = metaCache.get(k)
-    if (h != null && h._1 > now) h._2 else { val v = load; if (v.nodes.nonEmpty) metaCache.put(k, (now + metaTtl, v)); v }
+    if (h != null && h._1 > now) h._2 else { val v = load; if (v.loaded && v.nodes.nonEmpty) metaCache.put(k, (now + metaTtl, v)); v }
   }
 
   def invalidate(rootId: String): Unit =
@@ -108,36 +109,41 @@ class LpPolicyUtil {
 
   private def searchUrl: String = ProjectUtil.getConfigValue("service_search_base_path") + "/v3/search"
 
-  private def post(body: String): String = {
+  private def post(body: String): Option[String] = {
     val headers = new util.HashMap[String, String]() {{ put("Content-Type", "application/json") }}
     try {
       val r = HttpUtil.doPostRequest(searchUrl, body, headers)
-      if (r != null && r.getStatusCode == 200 && StringUtils.isNotBlank(r.getBody)) r.getBody
+      if (r != null && r.getStatusCode == 200 && StringUtils.isNotBlank(r.getBody)) Some(r.getBody)
       else {
         logger.warn(s"LpPolicyUtil: search degraded (status=${if (r != null) r.getStatusCode else -1}) url=$searchUrl")
-        "{}"
+        None
       }
     } catch {
       case ex: Exception =>
-        logger.warn(s"LpPolicyUtil: search call failed url=$searchUrl; degrading to empty result", ex)
-        "{}"
+        logger.warn(s"LpPolicyUtil: search call failed url=$searchUrl", ex)
+        None
     }
   }
 
-  private def searchByIds(ids: List[String], fields: List[String]): String = {
-    if (ids.isEmpty || fields.isEmpty) return "{}"
+  protected def searchByIds(ids: List[String], fields: List[String]): Option[String] = {
+    if (ids.isEmpty || fields.isEmpty) return Some("{}")
     val filters = new util.HashMap[String, AnyRef]() {{ put("status", util.Arrays.asList("Live")); put("identifier", ids.asJava) }}
-    val request = new util.HashMap[String, AnyRef]() {{ put("filters", filters); put("fields", fields.asJava) }}
+    val request = new util.HashMap[String, AnyRef]() {{
+      put("filters", filters); put("fields", fields.asJava); put("limit", Integer.valueOf(ids.size))
+    }}
     post(mapper.writeValueAsString(new util.HashMap[String, AnyRef]() {{ put("request", request) }}))
   }
 
   def lpMeta(rootId: String, ctx: RequestContext): LpMeta = cachedMeta(rootId) {
-    val rootJson = searchByIds(List(rootId), List("policy", "competencyFramework", "childNodes"))
-    val policy = parseField(rootJson, rootId, "policy").getOrElse("Strict")
-    val competencyFramework = parseField(rootJson, rootId, "competencyFramework").getOrElse("")
-    val childNodes = parseLpNodes(rootJson).get(rootId).map(_.childNodes).getOrElse(Nil)
-    val ids = (rootId :: childNodes).distinct
-    LpMeta(policy, competencyFramework, parseLpNodes(searchByIds(ids, List("primaryCategory", "childNodes"))))
+    val failed = LpMeta("Strict", "", Map.empty, loaded = false)
+    searchByIds(List(rootId), List("policy", "competencyFramework", "childNodes")).map { rootJson =>
+      val policy = parseField(rootJson, rootId, "policy").getOrElse("Strict")
+      val competencyFramework = parseField(rootJson, rootId, "competencyFramework").getOrElse("")
+      val childNodes = parseLpNodes(rootJson).get(rootId).map(_.childNodes).getOrElse(Nil)
+      val ids = (rootId :: childNodes).distinct
+      searchByIds(ids, List("primaryCategory", "childNodes"))
+        .map(json => LpMeta(policy, competencyFramework, parseLpNodes(json))).getOrElse(failed)
+    }.getOrElse(failed)
   }
 
   def policyOf(meta: LpMeta): String = meta.policy match {

@@ -2,12 +2,10 @@ package org.sunbird.viewer.engine
 
 import org.apache.pekko.actor.{ActorContext, ActorRef}
 import org.sunbird.common.ProjectUtil
-import org.sunbird.http.HttpClientUtil
+import org.sunbird.enrolments.ServiceCall
 import org.sunbird.keys.JsonKey
 import org.sunbird.logging.LoggerUtil
 import org.sunbird.request.{Request, RequestContext}
-
-import java.util
 
 trait EnrolDispatcher {
   def enrol(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit
@@ -16,7 +14,7 @@ trait EnrolDispatcher {
 object EnrolDispatcher {
   private def isMonolith: Boolean = !"distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))
   def apply(context: ActorContext): EnrolDispatcher =
-    if (isMonolith) new MonolithEnrolDispatcher(context) else new HttpEnrolDispatcher()
+    if (isMonolith) new MonolithEnrolDispatcher(context) else new HttpEnrolDispatcher(ServiceCall(context.system))
 }
 
 class MonolithEnrolDispatcher(context: ActorContext) extends EnrolDispatcher {
@@ -34,13 +32,13 @@ class MonolithEnrolDispatcher(context: ActorContext) extends EnrolDispatcher {
   }
 }
 
-class HttpEnrolDispatcher extends EnrolDispatcher {
+// fired off the aggregator's thread, so a slow or busy enrolment service never holds up a learner's rollups
+class HttpEnrolDispatcher(call: ServiceCall) extends EnrolDispatcher {
   private val logger = new LoggerUtil(classOf[HttpEnrolDispatcher])
   override def enrol(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
     val base = Option(ProjectUtil.getConfigValue("enrolment_service_base_url")).filter(_.nonEmpty).getOrElse("http://lern-service:9000")
-    val body = s"""{"request":{"userId":"$userId","courseId":"$courseId","batchId":"$batchId"}}"""
-    val headers = new util.HashMap[String, String]() {{ put("Content-Type", "application/json") }}
-    HttpClientUtil.post(base + "/private/v1/course/enroll", body, headers, ctx)
+    call.fire(base + "/private/v1/course/enroll", ServiceCall.learnerBody(userId, courseId, batchId),
+      s"viewer.lp: enrol user=$userId course=$courseId batch=$batchId", ctx)
     logger.info(ctx, s"viewer.lp: enrol dispatched | user=$userId course=$courseId batch=$batchId mode=distributed")
   }
 }

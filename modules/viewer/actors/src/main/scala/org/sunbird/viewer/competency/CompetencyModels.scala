@@ -58,7 +58,6 @@ case class Evidence(userId: String,
                     score: Option[Double],
                     maxScore: Option[Double],
                     issuerId: Option[String],
-                    note: Option[String],
                     occurredOn: Long,
                     revoked: Boolean = false,
                     revokedReason: Option[String] = None)
@@ -136,11 +135,6 @@ case class RoleIndex(skills: Map[String, Set[String]], retired: Set[String]) {
   def live: Set[String] = skills.keySet -- retired
 }
 
-/** One authored requirement row: role X requires leaf skill Y, in framework Z. */
-case class RoleSkillRow(frameworkId: String, roleId: String, skillId: String,
-                        roleName: String, status: String, version: Int, addedOn: Long,
-                        updatedOn: Long = 0L)
-
 /** A role as authored: its identity plus the full set of leaf skills it requires. */
 case class RoleDefinition(roleId: String, name: String, skills: Set[String],
                           status: String = RoleStatus.LIVE, version: Int = 1, updatedOn: Long = 0L)
@@ -153,8 +147,9 @@ case class RoleDefinition(roleId: String, name: String, skills: Set[String],
  * to see it at write time - the alternative is a role that quietly requires less than intended.
  */
 case class RoleDiff(roleId: String, added: Set[String], removed: Set[String],
-                    unchanged: Set[String], rejected: Set[String], retired: Boolean = false) {
-  def changed: Boolean = added.nonEmpty || removed.nonEmpty || retired
+                    unchanged: Set[String], rejected: Set[String], retired: Boolean = false,
+                    reactivated: Boolean = false) {
+  def changed: Boolean = added.nonEmpty || removed.nonEmpty || retired || reactivated
 }
 
 /**
@@ -169,6 +164,9 @@ object RoleStatus {
   val LIVE = "LIVE"
   val RETIRED = "RETIRED"
 }
+
+// What a gap read measures; each role is (frameworkId, roleId).
+case class GapScope(frameworkId: String, current: Option[(String, String)], targets: List[(String, String)])
 
 /** One recorded change to a learner's user_role row. */
 case class RoleAssignmentChange(userId: String, changeId: String, frameworkId: String,

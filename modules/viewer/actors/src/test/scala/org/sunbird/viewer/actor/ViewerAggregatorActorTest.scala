@@ -255,4 +255,26 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
   it should "never rewrite a completed enrolment (e.g. content added by a republish)" in {
     strictRollup(strictEnrol(2, 2, 100, "leaf1" -> 2), "leaf1" -> 2) { _ => }
   }
+
+  "aggregate on a Learning Path root" should "write nothing when the learner has no root enrolment" in {
+    val ops = mock[CassandraOperation]
+    val hru = mock[HierarchyRelationsUtil]
+    (hru.getLeafNodes(_: String, _: String, _: RequestContext)).expects(*, *, *).returning(List("leaf1")).anyNumberOfTimes()
+    (hru.getAncestors(_: String, _: String, _: RequestContext)).expects(*, *, *).returning(List("crsA", "lp")).anyNumberOfTimes()
+    (hru.getOptionalNodes(_: String, _: String, _: RequestContext)).expects(*, *, *).returning(Nil).anyNumberOfTimes()
+    (hru.getTrackableNodes(_: String, _: RequestContext)).expects(*, *).returning(List("crsA")).anyNumberOfTimes()
+    // consumption exists at the LP root; the only enrolment is a leftover child row, no root row
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) => f.containsKey("collectionid") })
+      .returning(rowsOf(uccLeaf("leaf1", 2))).anyNumberOfTimes()
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) => !f.containsKey("collectionid") })
+      .returning(rowsOf(enrol("crsA", "b1:crsA", 1))).anyNumberOfTimes()
+    (ops.batchUpdateWithPutAll(_: String, _: String, _: util.List[util.Map[String, util.Map[String, AnyRef]]], _: RequestContext))
+      .expects(*, *, *, *).never()
+    (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(*, *, *, *, *, *, *).never()
+
+    callActor(aggRequest("u1", "lp"), Props(new ViewerAggregatorActor().configure(ops, hru))) should not be null
+  }
 }

@@ -5,8 +5,6 @@ import com.typesafe.config.ConfigFactory;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.sunbird.cassandra.CassandraOperation;
-import org.sunbird.helper.ServiceFactory;
 import org.sunbird.actor.base.BaseActor;
 import org.sunbird.common.ElasticSearchHelper;
 import org.sunbird.exception.ProjectCommonException;
@@ -46,8 +44,8 @@ import java.util.stream.Collectors;
 public class CourseBatchManagementActor extends BaseActor {
 
   private CourseBatchDao courseBatchDao = new CourseBatchDaoImpl();
-  private CassandraOperation cassandraOperation = ServiceFactory.getInstance();
   private static final String ROOT_BATCH_ID = "rootBatchId";
+  private static final String CHILD_BATCH_ID = "childBatchId";
   private UserOrgService userOrgService = UserOrgServiceImpl.getInstance();
   private UserCoursesService userCoursesService = new UserCoursesService();
   private ElasticSearchService esService = EsClientFactory.getInstance();
@@ -88,9 +86,10 @@ public class CourseBatchManagementActor extends BaseActor {
     Map<String, Object> targetObject;
     List<Map<String, Object>> correlatedObject = new ArrayList<>();
     
-    String requestedBatchId = (String) request.get(JsonKey.BATCH_ID);
-    String courseBatchId = StringUtils.isNotBlank(requestedBatchId)
-        ? requestedBatchId
+    // only an LP child batch has a fixed id, and it comes from the server-set context, never the body
+    String childBatchId = (String) actorMessage.getContext().get(CHILD_BATCH_ID);
+    String courseBatchId = StringUtils.isNotBlank(childBatchId)
+        ? childBatchId
         : ProjectUtil.getUniqueIdFromTimestamp(actorMessage.getEnv());
     Map<String, String> headers = (Map<String, String>) actorMessage.getContext().get(JsonKey.HEADER);
     String requestedBy = (String) actorMessage.getContext().get(JsonKey.REQUESTED_BY);
@@ -109,6 +108,10 @@ public class CourseBatchManagementActor extends BaseActor {
     if (enrollmentEndDate != null) courseBatch.setEnrollmentEndDate(enrollmentEndDate);
     courseBatch.setStatus(CourseBatchUtil.computeBatchStatus(startDate, endDate));
     String courseId = (String) request.get(JsonKey.COURSE_ID);
+    if (StringUtils.isNotBlank(childBatchId) && batchExists(courseId, childBatchId, actorMessage.getRequestContext())) {
+      logger.info(actorMessage.getRequestContext(), "createCourseBatch: child batch " + childBatchId + " already exists; not overwriting");
+      return;
+    }
     Map<String, Object> contentDetails = getContentDetails(actorMessage.getRequestContext(),courseId, headers);
     courseBatch.setCreatedDate(ProjectUtil.getTimeStamp());
     if(StringUtils.isBlank(courseBatch.getCreatedBy()))
@@ -136,11 +139,16 @@ public class CourseBatchManagementActor extends BaseActor {
       batchOperationNotifier(actorMessage, courseBatch, null);
     }
     String rootBatchId = (String) actorMessage.getContext().getOrDefault(ROOT_BATCH_ID, courseBatchId);
-    if (HierarchyTrackableUtil.hasNestedTrackables(courseId, actorMessage.getRequestContext())) {
-      triggerChildBatchCreation(actorMessage, courseId, rootBatchId);
-    } else {
-      logger.info(actorMessage.getRequestContext(),
-          "createCourseBatch: no nested trackables; skipping child batch creation for course=" + courseId);
+    // the reply is already sent, so a failure here must not escape the actor
+    try {
+      if (HierarchyTrackableUtil.hasNestedTrackables(courseId, actorMessage.getRequestContext())) {
+        triggerChildBatchCreation(actorMessage, courseId, rootBatchId);
+      } else {
+        logger.info(actorMessage.getRequestContext(),
+            "createCourseBatch: no nested trackables; skipping child batch creation for course=" + courseId);
+      }
+    } catch (Exception ex) {
+      logger.error(actorMessage.getRequestContext(), "createCourseBatch: child batch creation failed for course=" + courseId, ex);
     }
   }
 
@@ -156,9 +164,10 @@ public class CourseBatchManagementActor extends BaseActor {
         child.setOperation("createBatch");
         child.getContext().putAll(parent.getContext());
         child.getContext().put(ROOT_BATCH_ID, rootBatchId);
+        child.getContext().put(CHILD_BATCH_ID, childBatchId);
         Map<String, Object> childReq = new HashMap<>(parent.getRequest());
         childReq.put(JsonKey.COURSE_ID, childCourseId);
-        childReq.put(JsonKey.BATCH_ID, childBatchId);
+        childReq.remove(JsonKey.BATCH_ID);
         child.setRequest(childReq);
         logger.info(ctx, "triggerChildBatchCreation: creating batch " + childBatchId + " for course " + childCourseId);
         self().tell(child, ActorRef.noSender());

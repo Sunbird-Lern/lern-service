@@ -11,7 +11,7 @@ class LedgerSnapshotSpec extends AnyFlatSpec with Matchers {
       userId = "u1", skillId = skill,
       evidenceId = AttainmentRules.evidenceId(occurredOn, source, sourceId, "b1"),
       frameworkId = "fw", sourceType = source, sourceId = sourceId, batchId = "b1",
-      score = None, maxScore = None, issuerId = None, note = None,
+      score = None, maxScore = None, issuerId = None,
       occurredOn = occurredOn, revoked = revoked)
 
   /** Stands in for the partition read: counts reads and returns whatever the "table" holds now. */

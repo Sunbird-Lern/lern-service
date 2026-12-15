@@ -39,7 +39,6 @@ class CompetencyDao(cassandra: CassandraOperation, keyspace: String) {
     e.score.foreach(v => row.put("score", java.lang.Double.valueOf(v)))
     e.maxScore.foreach(v => row.put("max_score", java.lang.Double.valueOf(v)))
     e.issuerId.foreach(v => row.put("issuer_id", v))
-    e.note.foreach(v => row.put("note", v))
     row.put("occurred_on", new util.Date(e.occurredOn))
     row.put("revoked", java.lang.Boolean.valueOf(e.revoked))
     e.revokedReason.foreach(v => row.put("revoked_reason", v))
@@ -126,61 +125,34 @@ class CompetencyDao(cassandra: CassandraOperation, keyspace: String) {
    * filters against the tree, because only it knows the leaves.
    */
   def readRoleSkills(frameworkId: String, ctx: RequestContext): RoleIndex = {
-    val rows = read(ROLE_SKILL_TABLE, Map("framework_id" -> frameworkId), ctx)
-    val skills = rows
-      .flatMap(r => for { role <- get(r, "roleid"); skill <- get(r, "skillid") } yield role -> skill)
-      .groupBy(_._1)
-      .map { case (role, pairs) => role -> pairs.map(_._2).toSet }
-    val retired = rows
-      .filter(r => get(r, "status").exists(_.equalsIgnoreCase(RoleStatus.RETIRED)))
-      .flatMap(r => get(r, "roleid")).toSet
-    RoleIndex(skills, retired)
+    val roles = rolesInFramework(frameworkId, ctx)
+    RoleIndex(roles.map(r => r.roleId -> r.skills).toMap,
+      roles.filter(_.status.equalsIgnoreCase(RoleStatus.RETIRED)).map(_.roleId).toSet)
   }
 
-  /** Raw rows, one per requirement, with status and version. The writer needs to see everything. */
-  def roleRowsOf(frameworkId: String, ctx: RequestContext): List[RoleSkillRow] =
+  // every role of a framework, one row each, RETIRED included
+  def rolesInFramework(frameworkId: String, ctx: RequestContext): List[RoleDefinition] =
     read(ROLE_SKILL_TABLE, Map("framework_id" -> frameworkId), ctx).flatMap { r =>
-      for { role <- get(r, "roleid"); skill <- get(r, "skillid") } yield RoleSkillRow(
-        frameworkId = frameworkId, roleId = role, skillId = skill,
-        roleName = get(r, "role_name").getOrElse(role),
+      get(r, "roleid").map(role => RoleDefinition(
+        roleId = role,
+        name = get(r, "role_name").getOrElse(role),
+        skills = setOf(r, "skills"),
         status = get(r, "status").getOrElse(RoleStatus.LIVE),
         version = intOf(r, "version").getOrElse(1),
-        addedOn = dateOf(r, "added_on").getOrElse(0L),
-        updatedOn = dateOf(r, "updated_on").getOrElse(0L))
+        updatedOn = dateOf(r, "updated_on").getOrElse(0L)))
     }
 
-  /**
-   * Writes rows of one role as a single logged batch, so a rename, a retire or a new requirement set
-   * reaches every row or none. The rows share `framework_id`, so the batch stays in one partition.
-   */
-  def writeRoleSkills(rows: List[RoleSkillRow], ctx: RequestContext): Unit = if (rows.nonEmpty) {
-    val now = System.currentTimeMillis()
-    val records = rows.map { r =>
-      val row = new util.HashMap[String, AnyRef]()
-      row.put("framework_id", r.frameworkId)
-      row.put("roleid", r.roleId)
-      row.put("skillid", r.skillId)
-      row.put("role_name", r.roleName)
-      row.put("status", r.status)
-      row.put("version", Integer.valueOf(r.version))
-      row.put("added_on", new util.Date(if (r.addedOn > 0) r.addedOn else now))
-      row.put("updated_on", new util.Date(if (r.updatedOn > 0) r.updatedOn else now))
-      row.asInstanceOf[util.Map[String, AnyRef]]
-    }
-    cassandra.batchInsertLogged(keyspace, ROLE_SKILL_TABLE, records.asJava, ctx)
-  }
-
-  /**
-   * Removes requirements of one role, in one batch. This IS a delete, unlike a role, which is
-   * retired: an un-ticked box in the matrix means the role never required that skill, so there is
-   * nothing to preserve. Evidence the learner already earned for the skill is untouched - it lives
-   * in user_skill_evidence and is not keyed by role.
-   */
-  def deleteRoleSkills(frameworkId: String, roleId: String, skillIds: Set[String],
-                       ctx: RequestContext): Unit = if (skillIds.nonEmpty) {
-    val keys = skillIds.toList.map(sk =>
-      mapOf("framework_id" -> frameworkId, "roleid" -> roleId, "skillid" -> sk))
-    cassandra.batchDelete(keyspace, ROLE_SKILL_TABLE, keys.asJava, ctx)
+  // one row per role, so a rename, a retire or a new skill set is a single atomic write
+  def writeRole(frameworkId: String, r: RoleDefinition, ctx: RequestContext): Unit = {
+    val row = new util.HashMap[String, AnyRef]()
+    row.put("framework_id", frameworkId)
+    row.put("roleid", r.roleId)
+    row.put("role_name", r.name)
+    row.put("skills", r.skills.asJava)
+    row.put("status", r.status)
+    row.put("version", Integer.valueOf(r.version))
+    row.put("updated_on", new util.Date(if (r.updatedOn > 0) r.updatedOn else System.currentTimeMillis()))
+    cassandra.insertRecord(keyspace, ROLE_SKILL_TABLE, row.asInstanceOf[util.Map[String, AnyRef]], ctx)
   }
 
   // ---- role assignment history ----------------------------------------------------------------
@@ -269,6 +241,7 @@ object CompetencyDao {
     case "courseid" => "courseId"
     case "batchid" => "batchId"
     case "skillid" => "skillId"
+    case "completedon" => "completedOn"
     case other => other
   }
 
@@ -279,7 +252,7 @@ object CompetencyDao {
     Option(r.get(col)).collect { case n: Number => n.doubleValue() }
 
   private[competency] def dateOf(r: util.Map[String, AnyRef], col: String): Option[Long] =
-    Option(r.get(col)).collect { case d: util.Date => d.getTime }
+    Option(r.get(col)).orElse(Option(r.get(camel(col)))).collect { case d: util.Date => d.getTime }
 
   private def bool(r: util.Map[String, AnyRef], col: String): Boolean =
     Option(r.get(col)).collect { case b: java.lang.Boolean => b.booleanValue() }.getOrElse(false)
@@ -295,7 +268,6 @@ object CompetencyDao {
     score = dbl(r, "score"),
     maxScore = dbl(r, "max_score"),
     issuerId = get(r, "issuer_id"),
-    note = get(r, "note"),
     occurredOn = dateOf(r, "occurred_on").getOrElse(0L),
     revoked = bool(r, "revoked"),
     revokedReason = get(r, "revoked_reason"))

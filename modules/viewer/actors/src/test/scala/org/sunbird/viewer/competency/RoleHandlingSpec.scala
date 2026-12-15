@@ -31,7 +31,7 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
 
   /** Primary key columns per table, so an insert overwrites the row Cassandra would. */
   private val keys = Map(
-    "role_skill" -> List("framework_id", "roleid", "skillid"),
+    "role_skill" -> List("framework_id", "roleid"),
     "user_role" -> List("userid", "framework_id"),
     "user_skill_evidence" -> List("userid", "skillid", "evidenceid"),
     "user_role_history" -> List("userid", "changeid"))
@@ -156,13 +156,10 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
   // invalidation here.
   private def writtenByAnotherPod(store: InMemoryCassandra, roleId: String, skills: String*): Unit = {
     val t = store.tables.getOrElseUpdate("role_skill", mutable.LinkedHashMap())
-    skills.foreach { sk =>
-      val row = new util.HashMap[String, AnyRef]()
-      row.put("framework_id", fw); row.put("roleid", roleId); row.put("skillid", sk)
-      row.put("role_name", roleId); row.put("status", RoleStatus.LIVE)
-      row.put("version", Integer.valueOf(1)); row.put("added_on", new util.Date())
-      t.put(List(fw, roleId, sk), row)
-    }
+    val row = new util.HashMap[String, AnyRef]()
+    row.put("framework_id", fw); row.put("roleid", roleId); row.put("skills", skills.toSet.asJava)
+    row.put("role_name", roleId); row.put("status", RoleStatus.LIVE); row.put("version", Integer.valueOf(1))
+    t.put(List(fw, roleId), row)
   }
 
   "a role authored on another pod" should "be measured here straight away" in {
@@ -179,7 +176,7 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
     s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
     measured(s, "staff-nurse-icu") shouldBe Some((2, 0)) // this pod caches the two-skill version
 
-    writtenByAnotherPod(store, "staff-nurse-icu", "c")
+    writtenByAnotherPod(store, "staff-nurse-icu", "a", "b", "c")
 
     measured(s, "staff-nurse-icu") shouldBe Some((3, 0))
   }
@@ -276,26 +273,32 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
 
   // ---- D6: a role write that fails part-way must not leave the role half changed ----------------
 
-  private def statuses(store: InMemoryCassandra, roleId: String): Set[AnyRef] =
-    store.tables("role_skill").values.filter(_.get("roleid") == roleId).map(_.get("status")).toSet
-
-  "roleRetire" should "retire every row of the role or none when a write fails" in {
-    val (s, store) = newService()
-    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b", "c"), null)
-    store.failNthRow(2)
-
-    an[Exception] should be thrownBy s.roleRetire(fw, "staff-nurse-icu", null)
-    statuses(store, "staff-nurse-icu") should have size 1
-  }
-
-  "roleUpsert" should "never leave a role short of both its old and new skills when a write fails" in {
+  "role_skill" should "hold one row per role, with its skills as a set" in {
     val (s, store) = newService()
     s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
-    store.failNthRow(2)
+    s.roleUpsert(fw, role("nursing-officer", "c"), null)
+
+    store.tables("role_skill").keySet shouldBe Set(List(fw, "staff-nurse-icu"), List(fw, "nursing-officer"))
+    store.tables("role_skill")(List(fw, "staff-nurse-icu")).get("skills")
+      .asInstanceOf[util.Collection[String]].asScala.toSet shouldBe Set("a", "b")
+  }
+
+  "roleRetire" should "leave the role live when the write fails" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b", "c"), null)
+    store.failNthRow(1)
+
+    an[Exception] should be thrownBy s.roleRetire(fw, "staff-nurse-icu", null)
+    s.roleRead(fw, Some("staff-nurse-icu"), null).map(_.status) shouldBe List(RoleStatus.LIVE)
+  }
+
+  "roleUpsert" should "keep the old skills whole when the write fails" in {
+    val (s, store) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
+    store.failNthRow(1)
 
     an[Exception] should be thrownBy s.roleUpsert(fw, role("staff-nurse-icu", "c", "d"), null)
-    val skills = s.roleRead(fw, Some("staff-nurse-icu"), null).map(_.skills).head
-    Set(Set("a", "b"), Set("c", "d"), Set("a", "b", "c", "d")) should contain(skills)
+    s.roleRead(fw, Some("staff-nurse-icu"), null).map(_.skills) shouldBe List(Set("a", "b"))
   }
 
   // ---- D7: a retired role stays retired; targets can be cleared ---------------------------------
@@ -319,6 +322,17 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
 
     s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null, reactivate = true)
     statusOf(s, "staff-nurse-icu") shouldBe RoleStatus.LIVE
+  }
+
+  it should "report a reactivation as a change, and a plain re-upsert of a live role as none" in {
+    val (s, _) = newService()
+    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
+    s.roleRetire(fw, "staff-nurse-icu", null)
+
+    val back = s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null, reactivate = true)
+    (back.reactivated, back.changed) shouldBe (true, true)
+    val again = s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null, reactivate = true)
+    (again.reactivated, again.changed) shouldBe (false, false)
   }
 
   "roleImport" should "not bring back a retired role named in an old matrix" in {
@@ -380,48 +394,38 @@ class RoleHandlingSpec extends AnyFlatSpec with Matchers {
 
   // ---- role_skill dates -------------------------------------------------------------------------
 
-  private def roleSkillDates(store: InMemoryCassandra, col: String): Map[AnyRef, AnyRef] =
-    store.tables("role_skill").values.map(r => r.get("skillid") -> r.get(col)).toMap
+  private def updatedOn(store: InMemoryCassandra): AnyRef =
+    store.tables("role_skill")(List(fw, "staff-nurse-icu")).get("updated_on")
 
-  "roleUpsert" should "keep the date a requirement was first added" in {
+  private def setUpdatedOn(store: InMemoryCassandra, d: util.Date): Unit =
+    store.tables("role_skill")(List(fw, "staff-nurse-icu")).put("updated_on", d)
+
+  "roleUpsert" should "move updated_on when the role changes, and keep it when nothing changes" in {
     val (s, store) = newService()
     s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
     val old = new util.Date(1000L)
-    store.tables("role_skill").values.foreach(_.put("added_on", old))
-
-    s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
-    roleSkillDates(store, "added_on")("a") shouldBe old
-    roleSkillDates(store, "added_on")("b") should not be old
-  }
-
-  it should "move updated_on on every row when the role changes, and keep it when nothing changes" in {
-    val (s, store) = newService()
-    s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
-    val old = new util.Date(1000L)
-    store.tables("role_skill").values.foreach(_.put("updated_on", old))
+    setUpdatedOn(store, old)
 
     s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
-    roleSkillDates(store, "updated_on")("a") shouldBe old
+    updatedOn(store) shouldBe old
 
     s.roleUpsert(fw, role("staff-nurse-icu", "a", "b"), null)
-    val after = roleSkillDates(store, "updated_on")
-    after("a") should not be old
-    after("a") shouldBe after("b")
-    s.roleRead(fw, Some("staff-nurse-icu"), null).head.updatedOn shouldBe after("a").asInstanceOf[util.Date].getTime
+    updatedOn(store) should not be old
+    s.roleRead(fw, Some("staff-nurse-icu"), null).head.updatedOn shouldBe updatedOn(store).asInstanceOf[util.Date].getTime
   }
 
   "roleRetire" should "move updated_on once, not on a repeat retire" in {
     val (s, store) = newService()
     s.roleUpsert(fw, role("staff-nurse-icu", "a"), null)
     val old = new util.Date(1000L)
-    store.tables("role_skill").values.foreach(_.put("updated_on", old))
+    setUpdatedOn(store, old)
 
     s.roleRetire(fw, "staff-nurse-icu", null)
-    roleSkillDates(store, "updated_on")("a") should not be old
+    updatedOn(store) should not be old
 
-    store.tables("role_skill").values.foreach(_.put("updated_on", old))
+    setUpdatedOn(store, old)
     s.roleRetire(fw, "staff-nurse-icu", null)
-    roleSkillDates(store, "updated_on")("a") shouldBe old
+    updatedOn(store) shouldBe old
   }
 
   // ---- one current role, target roles from any framework ----------------------------------------

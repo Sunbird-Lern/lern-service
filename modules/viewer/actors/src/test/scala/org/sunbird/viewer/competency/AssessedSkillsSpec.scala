@@ -15,7 +15,7 @@ class AssessedSkillsSpec extends AnyFlatSpec with Matchers {
     .asInstanceOf[CassandraOperation]
 
   private def ev(skill: String, sourceType: String, sourceId: String, batchId: String, revoked: Boolean = false) =
-    Evidence("u1", skill, s"$skill-$sourceId", "fw", sourceType, sourceId, batchId, None, None, None, None, 1L, revoked)
+    Evidence("u1", skill, s"$skill-$sourceId", "fw", sourceType, sourceId, batchId, None, None, None, 1L, revoked)
 
   private def serviceWith(rows: List[Evidence]): CompetencyService = new CompetencyService(ops, "ks") {
     override protected def newDao(): CompetencyDao = new CompetencyDao(ops, "ks") {

@@ -208,6 +208,11 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
     // per-node batch context: the LP root + its levels keep the LP batch (cb:B); a course — and any
     // unit/module under it — use that course's child batch (cb:B:course).
     val trackableSet: Set[String] = hierarchyRelationsUtil.getTrackableNodes(courseId, ctx).toSet
+    // an LP's child rows belong to its root enrolment; without one, a rollup would only overwrite rows nobody enrolled in
+    if (trackableSet.nonEmpty && !enrolRows.exists(r => r.get("courseId") == courseId && r.get("batchId") == batchId && r.get("active") != null)) {
+      logger.info(ctx, s"viewer.rollup: skip(not enrolled in the LP batch) | user=$userId course=$courseId batch=$batchId")
+      return
+    }
     def ownerCourseOf(node: String): Option[String] =
       if (trackableSet.contains(node)) Some(node)
       else ancestors.values.collectFirst {

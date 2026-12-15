@@ -12,7 +12,7 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
       evidenceId = AttainmentRules.evidenceId(occurredOn, source, sourceId, "b1"),
       frameworkId = "fw_health_competency",
       sourceType = source, sourceId = sourceId, batchId = "b1",
-      score = None, maxScore = None, issuerId = None, note = None,
+      score = None, maxScore = None, issuerId = None,
       occurredOn = occurredOn, revoked = revoked)
 
   "fullMarks" should "hold when every question is at its maximum" in {
@@ -178,6 +178,16 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
     early < late shouldBe true
   }
 
+  it should "be the time and a UUID, with no short hash" in {
+    AttainmentRules.evidenceId(1700000000000L, SourceType.ASSESSMENT, "do_qs", "b1") should fullyMatch regex
+      "\\d{19}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  }
+
+  it should "never repeat for an external credential, so two imports for one skill both stay" in {
+    AttainmentRules.evidenceId(1L, SourceType.EXTERNAL, "external", "") should not be
+      AttainmentRules.evidenceId(1L, SourceType.EXTERNAL, "external", "")
+  }
+
   "AttainmentRules.isDuplicate" should "spot the same course credited again" in {
     val existing = Seq(("COURSE", "do_course1", "b1", false))
     AttainmentRules.isDuplicate(existing, "COURSE", "do_course1", "b1") shouldBe true
@@ -190,9 +200,11 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
     AttainmentRules.isDuplicate(existing, "LEARNING_PATH", "do_course1", "b1") shouldBe false
   }
 
-  // A revoked row is not evidence any more; re-earning the course must be able to record it again.
-  it should "ignore a revoked row" in {
-    AttainmentRules.isDuplicate(Seq(("COURSE", "do_c", "b1", true)), "COURSE", "do_c", "b1") shouldBe false
+  // A revoked completion must not come back on the next rollup or reproject of the same batch.
+  it should "keep a revoked course or Learning Path revoked" in {
+    AttainmentRules.isDuplicate(Seq(("COURSE", "do_c", "b1", true)), "COURSE", "do_c", "b1") shouldBe true
+    AttainmentRules.isDuplicate(Seq(("LEARNING_PATH", "do_lp", "b", true)), "LEARNING_PATH", "do_lp", "b") shouldBe true
+    AttainmentRules.isDuplicate(Seq(("COURSE", "do_c", "b1", true)), "COURSE", "do_c", "b2") shouldBe false
   }
 
   // Held needs one live row; a second passing attempt of the same question set adds nothing.
