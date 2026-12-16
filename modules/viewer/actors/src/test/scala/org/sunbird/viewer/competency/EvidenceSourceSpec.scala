@@ -26,10 +26,13 @@ class EvidenceSourceSpec extends AnyFlatSpec with Matchers {
            {"code":"comp-1","children":[{"code":"a"},{"code":"b"}]},
            {"code":"comp-2","children":[{"code":"c"},{"code":"d"}]}]}]}]}}}"""
 
-  private val skillTags = Map("lp-1" -> List("a", "b"), "course-1" -> List("c"))
+  private val skillTags = Map("lp-1" -> List("a", "b"), "course-1" -> List("c"), "eval-1" -> List("a", "d"),
+    "course-2" -> List("d"))
+  private val categories = Map("lp-1" -> "Learning Path", "course-1" -> "Course", "eval-1" -> "Evaluation Course")
 
   private class InMemoryCassandra extends InvocationHandler {
     val rows = mutable.LinkedHashMap[List[AnyRef], util.Map[String, AnyRef]]()
+    val attempts = mutable.ListBuffer[util.Map[String, AnyRef]]()
 
     override def invoke(proxy: AnyRef, m: Method, args: Array[AnyRef]): AnyRef = m.getName match {
       case "insertRecord" if args.length == 4 =>
@@ -38,8 +41,9 @@ class EvidenceSourceSpec extends AnyFlatSpec with Matchers {
         new Response()
       case "getRecords" if args.length == 5 =>
         val filter = args(2).asInstanceOf[util.Map[String, AnyRef]].asScala
-        val found = if (args(1) == CompetencyDao.EVIDENCE_TABLE)
-          rows.values.filter(r => filter.forall { case (k, v) => r.get(k) == v }).toList else Nil
+        val table = if (args(1) == CompetencyDao.EVIDENCE_TABLE) rows.values.toList
+          else if (args(1) == CompetencyDao.ASSESSMENT_TABLE) attempts.toList else Nil
+        val found = table.filter(r => filter.forall { case (k, v) => r.get(k) == v })
         val r = new Response()
         r.put(JsonKey.RESPONSE, new util.ArrayList[util.Map[String, AnyRef]](found.asJava))
         r
@@ -63,6 +67,7 @@ class EvidenceSourceSpec extends AnyFlatSpec with Matchers {
           override protected def fetchFramework(frameworkId: String): String = framework
           override def claimsOf(nodeIds: List[String], skillField: String, ctx: RequestContext): Map[String, List[String]] =
             nodeIds.flatMap(id => skillTags.get(id).map(id -> _)).toMap
+          override def categoryOf(nodeId: String, ctx: RequestContext): Option[String] = categories.get(nodeId)
         }
     }
     (service, store)
@@ -126,5 +131,31 @@ class EvidenceSourceSpec extends AnyFlatSpec with Matchers {
     s.onNodeCompleted(learner, fw, "course-1", "batch-2:course-1", isRoot = false, 2000L, null)
 
     s.heldSkills(learner, null) shouldBe Set("c")
+  }
+
+  "completing an Evaluation Course" should "record nothing, since its skills are earned by score" in {
+    val (s, store) = newService()
+    s.onNodeCompleted(learner, fw, "eval-1", "batch-1:eval-1", isRoot = false, 1000L, null)
+
+    store.rows shouldBe empty
+    s.heldSkills(learner, null) shouldBe Set.empty
+  }
+
+  "a course whose category cannot be read" should "credit nothing rather than risk crediting an assessment" in {
+    val (s, store) = newService()
+    s.onNodeCompleted(learner, fw, "course-2", "batch-1:course-2", isRoot = false, 1000L, null)
+
+    store.rows shouldBe empty
+  }
+
+  "attemptedQuestionSets" should "list the question sets attempted in that course batch only" in {
+    val (s, store) = newService()
+    def attempt(course: String, batch: String, qs: String) = store.attempts += new util.HashMap[String, AnyRef]() {{
+      put("user_id", learner); put("collection_id", course); put("context_id", batch); put("content_id", qs)
+    }}
+    attempt("course-1", "batch-1", "qs-1"); attempt("course-1", "batch-1", "qs-1")
+    attempt("course-1", "batch-2", "qs-2"); attempt("course-3", "batch-1", "qs-3")
+
+    s.attemptedQuestionSets(learner, "course-1", "batch-1", null) shouldBe List("qs-1")
   }
 }

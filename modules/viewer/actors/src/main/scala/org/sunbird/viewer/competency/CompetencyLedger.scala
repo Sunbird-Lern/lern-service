@@ -3,6 +3,7 @@ package org.sunbird.viewer.competency
 import org.sunbird.assessment.service.CassandraService
 import org.sunbird.logging.LoggerUtil
 import org.sunbird.request.RequestContext
+import org.sunbird.viewer.util.LpPolicyUtil
 
 /**
  * Appends facts. Never decides what is held — that is the projector's job.
@@ -21,10 +22,20 @@ class CompetencyLedger(dao: CompetencyDao,
 
   private val logger = new LoggerUtil(classOf[CompetencyLedger])
 
-  /** Completing a course records every leaf skill it teaches. */
+  /** Completing a course records every leaf skill it teaches; an assessment course earns only by score. */
   def creditCourse(snap: LedgerSnapshot, meta: CompetencyMeta, courseId: String, batchId: String,
-                   completedOn: Long, ctx: RequestContext): Set[String] =
-    creditCompletion(snap, meta, courseId, batchId, SourceType.COURSE, completedOn, ctx)
+                   completedOn: Long, ctx: RequestContext): Set[String] = {
+    if (meta.isEmpty) return Set.empty
+    frameworkUtil.categoryOf(courseId, ctx) match {
+      case Some(c) if c == LpPolicyUtil.AssessmentPrimaryCategory =>
+        logger.info(ctx, s"competency.ledger: completion skip(assessment course) | user=${snap.userId} course=$courseId")
+        Set.empty
+      case Some(_) => creditCompletion(snap, meta, courseId, batchId, SourceType.COURSE, completedOn, ctx)
+      case None =>
+        logger.warn(ctx, s"competency.ledger: completion skip(category unavailable) | user=${snap.userId} course=$courseId", null)
+        Set.empty
+    }
+  }
 
   /** Completing a Learning Path records the skills the programme itself declares. */
   def creditCollection(snap: LedgerSnapshot, meta: CompetencyMeta, rootId: String, batchId: String,

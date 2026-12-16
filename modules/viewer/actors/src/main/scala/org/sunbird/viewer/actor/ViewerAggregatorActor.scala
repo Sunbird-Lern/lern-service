@@ -413,9 +413,11 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
                                  isLpRoot: Boolean, ctx: RequestContext): Unit = {
     if (isLpRoot) return
     try {
-      lpProgression.competencyService.frameworkOf(nodeId, ctx).foreach { fw =>
-        lpProgression.competencyService.onNodeCompleted(userId, fw, nodeId, nodeBatchId,
-          isRoot = false, System.currentTimeMillis(), ctx)
+      val competency = lpProgression.competencyService
+      competency.frameworkOf(nodeId, ctx).foreach { fw =>
+        competency.onNodeCompleted(userId, fw, nodeId, nodeBatchId, isRoot = false, System.currentTimeMillis(), ctx)
+        competency.onAssessed(userId, fw, nodeId, nodeBatchId,
+          competency.attemptedQuestionSets(userId, nodeId, nodeBatchId, ctx), ctx)
       }
     } catch {
       case ex: Exception =>

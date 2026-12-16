@@ -102,6 +102,10 @@ class CompetencyService(cassandra: CassandraOperation, keyspace: String,
   }
 
   /** Everything the learner currently holds. The waiver test and the gap both read this. */
+  /** Question sets the learner attempted in a course batch, so a standalone course is credited by score too. */
+  def attemptedQuestionSets(userId: String, courseId: String, batchId: String, ctx: RequestContext): List[String] =
+    dao.assessedContentIds(userId, courseId, batchId, ctx)
+
   def heldSkills(userId: String, ctx: RequestContext): Set[String] =
     projector.held(userId, ctx).keySet
 
