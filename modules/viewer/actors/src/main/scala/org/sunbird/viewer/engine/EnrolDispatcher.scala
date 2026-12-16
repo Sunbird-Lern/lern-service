@@ -28,7 +28,8 @@ class MonolithEnrolDispatcher(context: ActorContext) extends EnrolDispatcher {
     req.put(JsonKey.USER_ID, userId); req.put(JsonKey.COURSE_ID, courseId); req.put(JsonKey.BATCH_ID, batchId)
     val path = Option(ProjectUtil.getConfigValue("enrolment_actor_path")).filter(_.nonEmpty).getOrElse("/user/course-enrolment-actor")
     context.actorSelection(path).tell(req, ActorRef.noSender)
-    logger.info(ctx, s"viewer.lp: enrol dispatched | user=$userId course=$courseId batch=$batchId mode=monolith")
+    // a fire-and-forget tell: a rejection inside the enrolment actor never comes back here
+    logger.info(ctx, s"viewer.lp: enrol sent (result unobserved) | user=$userId course=$courseId batch=$batchId mode=monolith")
   }
 }
 

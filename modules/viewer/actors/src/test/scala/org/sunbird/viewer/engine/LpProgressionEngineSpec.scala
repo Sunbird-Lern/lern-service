@@ -118,6 +118,40 @@ class LpProgressionEngineSpec extends AnyFlatSpec with Matchers with MockFactory
     disp.enrolled shouldBe empty // nothing left to open; LP root completed
   }
 
+  "advance (course complete from the LP root's consumption)" should "open the next level when the course has no enrolment row" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    stubUpdate(ops)
+    (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(LpMeta("Strict", "", Map.empty[String, NodeMeta])).anyNumberOfTimes()
+    (lp.policyOf(_: LpMeta)).expects(*).returns("Strict").anyNumberOfTimes()
+
+    // crsA has no child enrolment row (its child batch is missing), but the rollup saw all its leaves complete
+    engineWith(ops, lp, disp, cert).advance("uR", "lp", "bR", trackable, Map(("lp", "bR") -> 0), ancestorsOf, Set("crsA"), ctx)
+
+    disp.enrolled.toList shouldBe List(("uR", "crsB", "bR:crsB"))
+  }
+
+  it should "complete the LP and issue the certificate" in {
+    val ops = mock[CassandraOperation]
+    val lp = mock[LpPolicyUtil]
+    val disp = new FakeDispatcher
+    val cert = mock[CertificateUtil]
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(emptyRows).anyNumberOfTimes()
+    stubUpdate(ops)
+    (lp.lpMeta(_: String, _: RequestContext)).expects(*, *).returns(LpMeta("Strict", "", Map.empty[String, NodeMeta])).anyNumberOfTimes()
+    (lp.policyOf(_: LpMeta)).expects(*).returns("Strict").anyNumberOfTimes()
+    (cert.publishCertificateIssueEvent(_: String, _: String, _: String, _: RequestContext)).expects("uS", "lp", "bS", *).once()
+
+    engineWith(ops, lp, disp, cert).advance("uS", "lp", "bS", trackable, Map(("lp", "bS") -> 0), ancestorsOf, Set("crsA", "crsB"), ctx)
+
+    disp.enrolled shouldBe empty
+  }
+
   "advance (Adaptive, no pre-assessment)" should "halt and open nothing (misconfigured)" in {
     val ops = mock[CassandraOperation]
     val lp = mock[LpPolicyUtil]

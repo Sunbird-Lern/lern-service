@@ -216,12 +216,16 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
   }
 
   private def strictRollup(enrolRow: util.Map[String, AnyRef], consumed: (String, Int)*)(expectWrites: CassandraOperation => Unit): Unit =
+    strictRollupWith(Nil, enrolRow, consumed: _*)(expectWrites)
+
+  private def strictRollupWith(optional: List[String], enrolRow: util.Map[String, AnyRef], consumed: (String, Int)*)
+                              (expectWrites: CassandraOperation => Unit): Unit =
     withMode("strict", "content") {
       val ops = mock[CassandraOperation]
       val hru = mock[HierarchyRelationsUtil]
       (hru.getLeafNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List("leaf1", "leaf2")).anyNumberOfTimes()
       (hru.getAncestors(_: String, _: String, _: RequestContext)).expects("c1", *, *).returning(List("c1")).anyNumberOfTimes()
-      (hru.getOptionalNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(List()).anyNumberOfTimes()
+      (hru.getOptionalNodes(_: String, _: String, _: RequestContext)).expects("c1", "c1", *).returning(optional).anyNumberOfTimes()
       (hru.getTrackableNodes(_: String, _: RequestContext)).expects(*, *).returning(Nil).anyNumberOfTimes()
       (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
         .expects(where { (_: String, _: String, f: util.Map[String, AnyRef], _: util.List[String], _: RequestContext) => f.containsKey("collectionid") })
@@ -254,6 +258,16 @@ class ViewerAggregatorActorTest extends AnyFlatSpec with Matchers with MockFacto
 
   it should "never rewrite a completed enrolment (e.g. content added by a republish)" in {
     strictRollup(strictEnrol(2, 2, 100, "leaf1" -> 2), "leaf1" -> 2) { _ => }
+  }
+
+  it should "record a completed optional leaf in contentStatus while progress counts only required leaves" in {
+    strictRollupWith(List("leaf2"), strictEnrol(0, 0, 0), "leaf2" -> 2) { ops =>
+      (ops.updateRecordIf(_: String, _: String, _: util.Map[String, AnyRef], _: util.Map[String, AnyRef], _: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext))
+        .expects(where { (_: String, _: String, _: util.Map[String, AnyRef], upd: util.Map[String, AnyRef],
+          app: util.Map[String, util.Map[String, AnyRef]], _: util.Map[String, AnyRef], _: RequestContext) =>
+          upd.isEmpty && app.get("contentstatus") == java.util.Collections.singletonMap("leaf2", Integer.valueOf(2)) })
+        .returning(true).once()
+    }
   }
 
   "aggregate on a Learning Path root" should "write nothing when the learner has no root enrolment" in {
