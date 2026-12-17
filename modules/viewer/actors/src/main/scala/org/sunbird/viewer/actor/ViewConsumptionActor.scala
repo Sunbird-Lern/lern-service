@@ -15,6 +15,7 @@ import org.sunbird.keys.JsonKey
 import org.sunbird.learner.util.Util
 import org.sunbird.request.{Request, RequestContext}
 import org.sunbird.response.{Response, ResponseCode}
+import org.sunbird.viewer.engine.LpCourseGate
 
 import java.util
 import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
@@ -32,6 +33,21 @@ class ViewConsumptionActor @Inject() (
   private val consumptionDBInfo = Util.dbInfoMap.get(JsonKey.LEARNER_CONTENT_DB)
   private val CONSUMPTION_TABLE = "user_content_consumption"
   private val enrolmentDBInfo = Util.dbInfoMap.get(JsonKey.LEARNER_COURSE_DB)
+  private var lpGate: LpCourseGate = _
+
+  private def gate: LpCourseGate = { if (lpGate == null) lpGate = LpCourseGate(cassandraOperation); lpGate }
+
+  // LPs run in strict mode only; content in an LP course the path has not opened yet is refused
+  private def requireOpenLpCourse(key: util.HashMap[String, AnyRef], ctx: RequestContext): Unit =
+    if (ViewerMode.mode() == "strict")
+      gate.lockedCourse(keyOf(key, "userid"), keyOf(key, "collectionid"), keyOf(key, "contextid"), keyOf(key, "contentid"), ctx)
+        .foreach { course =>
+          logger.info(ctx, s"view: refused(LP course not open) | user=${key.get("userid")} lp=${key.get("collectionid")} course=$course content=${key.get("contentid")}")
+          ProjectCommonException.throwClientErrorException(ResponseCode.invalidRequestData,
+            s"Content belongs to course $course of this Learning Path, which is not open yet")
+        }
+
+  private def keyOf(key: util.HashMap[String, AnyRef], k: String): String = Option(key.get(k)).map(_.toString).orNull
   // assessment scoring reuses the assessment-aggregator services in-process (same math + persistence as the legacy job);
   // assessmentCassandra shares the injected CassandraOperation so setCassandraOperation() controls it in tests too
   private lazy val assessmentService = new AssessmentService(new ContentService())
@@ -73,6 +89,7 @@ class ViewConsumptionActor @Inject() (
   private def viewAssess(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val userId = key.get("userid").asInstanceOf[String]
     val collectionId = key.get("collectionid").asInstanceOf[String]
     val contextId = key.get("contextid").asInstanceOf[String]
@@ -241,6 +258,7 @@ class ViewConsumptionActor @Inject() (
   private def viewStart(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val existing = readRow(key, ctx)
     if (existing == null) {
       val row = new util.HashMap[String, AnyRef](key)
@@ -266,6 +284,7 @@ class ViewConsumptionActor @Inject() (
   private def viewUpdate(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val existing = readRow(key, ctx)
     if (existing != null && statusOf(existing) < 2) {
       val row = new util.HashMap[String, AnyRef](key)
@@ -284,6 +303,7 @@ class ViewConsumptionActor @Inject() (
   private def viewEnd(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val existing = readRow(key, ctx)
     val row = new util.HashMap[String, AnyRef](key)
     row.put("status", Integer.valueOf(2))
@@ -413,6 +433,11 @@ class ViewConsumptionActor @Inject() (
   // for tests
   def setCassandraOperation(ops: org.sunbird.cassandra.CassandraOperation): ViewConsumptionActor = {
     cassandraOperation = ops
+    this
+  }
+
+  def setLpGate(g: LpCourseGate): ViewConsumptionActor = {
+    lpGate = g
     this
   }
 }
