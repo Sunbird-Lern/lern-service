@@ -53,6 +53,13 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
     AttainmentRules.earnedIn(Map.empty) shouldBe Set.empty[String]
   }
 
+  it should "not earn a skill one of whose questions was answered wrong" in {
+    // q1, q2 -> skill1; q3 -> skill2. q1 and q3 right, q2 wrong.
+    AttainmentRules.earnedIn(Map(
+      "skill1" -> List((1d, 1d), (0d, 1d)),
+      "skill2" -> List((1d, 1d)))) shouldBe Set("skill2")
+  }
+
   "earnedAcross" should "union attempts rather than take a best one" in {
     // attempt 1 scored less overall but got hand-hygiene right; attempt 2 got ppe-use right.
     // Taking a "best" attempt by total score would lose one of them.

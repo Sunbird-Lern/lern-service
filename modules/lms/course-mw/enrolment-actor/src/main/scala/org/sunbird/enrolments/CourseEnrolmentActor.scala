@@ -337,25 +337,16 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
         enrolments.map(enrolment => {
             val leafNodesCount: Int = enrolment.getOrDefault("leafNodesCount", 0.asInstanceOf[AnyRef]).asInstanceOf[Int]
             val progress: Int = enrolment.getOrDefault("progress", 0.asInstanceOf[AnyRef]).asInstanceOf[Int]
-            enrolment.put("status", getCompletionStatus(progress, leafNodesCount).asInstanceOf[AnyRef])
-            enrolment.put("completionPercentage", getCompletionPerc(progress, leafNodesCount).asInstanceOf[AnyRef])
+            CourseEnrolmentActor.fillProgressData(enrolment, progress, leafNodesCount)
         })
         enrolments
     }
 
-    def getCompletionStatus(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
-        case 0 => 0
-        case it if 1 until leafNodesCount contains it => 1
-        case `leafNodesCount` => 2
-        case _ => 2
-    }
+    def getCompletionStatus(completedCount: Int, leafNodesCount: Int): Int =
+        CourseEnrolmentActor.completionStatus(completedCount, leafNodesCount)
 
-    def getCompletionPerc(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
-        case 0 => 0
-        case it if 1 until leafNodesCount contains it => (completedCount * 100) / leafNodesCount
-        case `leafNodesCount` => 100
-        case _ => 100
-    }
+    def getCompletionPerc(completedCount: Int, leafNodesCount: Int): Int =
+        CourseEnrolmentActor.completionPerc(completedCount, leafNodesCount)
 
     def getCacheKey(userId: String) = s"$userId:user-enrolments"
 
@@ -412,4 +403,30 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
     }
 }
 
+object CourseEnrolmentActor {
 
+    def completionStatus(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
+        case 0 => 0
+        case it if 1 until leafNodesCount contains it => 1
+        case `leafNodesCount` => 2
+        case _ => 2
+    }
+
+    def completionPerc(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
+        case 0 => 0
+        case it if 1 until leafNodesCount contains it => (completedCount * 100) / leafNodesCount
+        case `leafNodesCount` => 100
+        case _ => 100
+    }
+
+    private def hasNumber(enrolment: java.util.Map[String, AnyRef], key: String): Boolean =
+        Seq(enrolment.get(key), enrolment.get(key.toLowerCase)).exists(_.isInstanceOf[Number])
+
+    // stored figures win: an LP root's progress counts courses, not the leaves leafNodesCount counts
+    def fillProgressData(enrolment: java.util.Map[String, AnyRef], progress: Int, leafNodesCount: Int): Unit = {
+        if (!hasNumber(enrolment, "status"))
+            enrolment.put("status", Integer.valueOf(completionStatus(progress, leafNodesCount)))
+        if (!hasNumber(enrolment, "completionPercentage"))
+            enrolment.put("completionPercentage", Integer.valueOf(completionPerc(progress, leafNodesCount)))
+    }
+}

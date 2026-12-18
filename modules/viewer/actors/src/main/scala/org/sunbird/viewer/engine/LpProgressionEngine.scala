@@ -25,7 +25,8 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
               status: Map[(String, String), Int], ancestorsOf: String => List[String],
               completedNow: Set[String], ctx: RequestContext): Unit = {
     val childBatchOf = (c: String) => batchId + ":" + c
-    val courseComplete = (c: String) => status.get((c, childBatchOf(c))).contains(2)
+    // its own enrolment row, or the rollup saw every leaf complete at the LP root (the row may not exist)
+    val courseComplete = (c: String) => status.get((c, childBatchOf(c))).contains(2) || completedNow.contains(c)
     // only a learner enrolled in the LP batch may progress through it or be enrolled into its courses
     if (!status.contains((rootId, batchId))) {
       logger.info(ctx, s"viewer.lp: not enrolled in the LP batch; skipping | user=$userId root=$rootId batch=$batchId")
@@ -38,7 +39,7 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
     catch { case ex: Exception => logger.error(ctx, s"viewer.lp: crediting failed; progression continues | user=$userId root=$rootId", ex) }
 
     val levelByCourse = ProgressionPolicy.levelByCourse(trackable, ancestorsOf, rootId)
-    if (!ensureOptionalityComputed(userId, rootId, batchId, trackable, levelByCourse, status, meta, ctx)) return
+    if (!ensureOptionalityComputed(userId, rootId, batchId, trackable, levelByCourse, status, courseComplete, meta, ctx)) return
     val optional = readOptionality(userId, rootId, batchId, ctx)._1.toSet
     val levels = ProgressionPolicy.orderedLevels(trackable, levelByCourse)
 
@@ -128,8 +129,8 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
 
   private def ensureOptionalityComputed(userId: String, rootId: String, batchId: String, trackable: List[String],
                                         levelByCourse: Map[String, String],
-                                        status: Map[(String, String), Int], meta: LpMeta,
-                                        ctx: RequestContext): Boolean = {
+                                        status: Map[(String, String), Int], courseComplete: String => Boolean,
+                                        meta: LpMeta, ctx: RequestContext): Boolean = {
     if (readOptionality(userId, rootId, batchId, ctx)._2) return true
     // optionality is saved once and never recomputed, so never compute it from a failed metadata read
     if (!meta.loaded) {
@@ -148,8 +149,6 @@ class LpProgressionEngine(cassandraOperation: CassandraOperation,
       logger.warn(ctx, s"viewer.lp: Adaptive LP has no pre-assessment; halting (misconfigured, opening nothing) | user=$userId root=$rootId", null)
       return false
     }
-    val childBatchOf = (c: String) => batchId + ":" + c
-    val courseComplete = (c: String) => status.get((c, childBatchOf(c))).contains(2)
     // Only Adaptive defers optionality until the pre-assessment is taken; it waives on that assessment alone.
     if (policy.equalsIgnoreCase("Adaptive") && preAssessment.exists(pa => !courseComplete(pa))) return true
 

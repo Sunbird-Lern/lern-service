@@ -29,7 +29,7 @@ object LpPolicyUtil {
   private val PRACTICE_QUESTION_SET: String =
     Option(ProjectUtil.getConfigValue("lp_question_set_primary_category")).map(_.trim).filter(_.nonEmpty)
       .getOrElse("Practice Question Set")
-  private val ASSESSMENT_PRIMARY_CATEGORY: String =
+  val AssessmentPrimaryCategory: String =
     Option(ProjectUtil.getConfigValue("lp_assessment_primary_category")).map(_.trim).filter(_.nonEmpty)
       .getOrElse("Evaluation Course")
   private val COURSE_PRIMARY_CATEGORY: String =
@@ -64,7 +64,7 @@ object LpPolicyUtil {
       .flatMap(r => Option(r.get(field)).map(_.toString)).filter(_.nonEmpty)
 
   def isAssessment(courseId: String, nodes: Map[String, NodeMeta]): Boolean =
-    nodes.get(courseId).exists(_.primaryCategory == ASSESSMENT_PRIMARY_CATEGORY)
+    nodes.get(courseId).exists(_.primaryCategory == AssessmentPrimaryCategory)
 
   def questionSets(courseId: String, nodes: Map[String, NodeMeta]): List[String] =
     nodes.get(courseId).toList.flatMap(_.childNodes)
@@ -74,7 +74,7 @@ object LpPolicyUtil {
   def courses(nodes: Map[String, NodeMeta]): List[String] =
     nodes.collect { case (id, n)
       if n.primaryCategory == COURSE_PRIMARY_CATEGORY ||
-         n.primaryCategory == ASSESSMENT_PRIMARY_CATEGORY => id }.toList.sorted
+         n.primaryCategory == AssessmentPrimaryCategory => id }.toList.sorted
 
   /** Every question set in the programme, whichever course holds it. */
   def allQuestionSets(nodes: Map[String, NodeMeta]): List[String] =

@@ -38,10 +38,12 @@ object CompetencyFrameworkUtil {
   private val claimCache = new java.util.concurrent.ConcurrentHashMap[String, (Long, List[String])]()
   // collection id -> the competencyFramework it declares
   private val fwOfCollection = new java.util.concurrent.ConcurrentHashMap[String, (Long, String)]()
+  // node id -> its primaryCategory, which decides whether completing it may credit skills
+  private val categoryCache = new java.util.concurrent.ConcurrentHashMap[String, (Long, String)]()
 
   def invalidate(frameworkId: String): Unit =
     if (StringUtils.isBlank(frameworkId)) {
-      metaCache.clear(); claimCache.clear(); fwOfCollection.clear()
+      metaCache.clear(); claimCache.clear(); fwOfCollection.clear(); categoryCache.clear()
     } else {
       metaCache.remove(frameworkId)
       claimCache.clear(); fwOfCollection.clear()
@@ -304,6 +306,20 @@ class CompetencyFrameworkUtil(roleSource: (String, RequestContext) => RoleIndex)
       .flatMap(r => Option(r.get("competencyFramework")).map(_.toString)).filter(_.nonEmpty)
     fwOfCollection.put(collectionId, (now + metaTtl, fw.getOrElse("")))
     fw
+  }
+
+  /** primaryCategory of a node; None when it cannot be read, so a caller never has to guess. */
+  def categoryOf(nodeId: String, ctx: RequestContext): Option[String] = {
+    if (StringUtils.isBlank(nodeId)) return None
+    val now = System.currentTimeMillis()
+    val hit = categoryCache.get(nodeId)
+    if (hit != null && hit._1 > now) return Some(hit._2)
+    val json = searchByIds(List(nodeId), List("primaryCategory")).getOrElse(return None)
+    val category = result(json).asScala.values.collect {
+      case l: util.List[_] => l.asInstanceOf[util.List[util.Map[String, AnyRef]]].asScala
+    }.flatten.toList.headOption.flatMap(r => str(r, "primaryCategory"))
+    category.foreach(c => categoryCache.put(nodeId, (now + metaTtl, c)))
+    category
   }
 
   /** `targetRole` declared on a collection. Not cached: read once per coverage request. */

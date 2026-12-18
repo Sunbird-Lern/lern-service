@@ -224,9 +224,11 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
 
     // Aggregates: root + every ancestor node; required per node = its leafNodes − effectiveOptional.
     val courseAgg = activityAggUtil.computeCourseActivityAgg(uc, leafNodes, effectiveOptional, contextOf, ctx)
-    val collectionsWithLeafNodes: Map[String, List[String]] = childCollections.map { col =>
-      (col, hierarchyRelationsUtil.getLeafNodes(courseId, col, ctx).diff(effectiveOptional))
+    val collectionsAllLeafNodes: Map[String, List[String]] = childCollections.map { col =>
+      (col, hierarchyRelationsUtil.getLeafNodes(courseId, col, ctx))
     }.toMap
+    val collectionsWithLeafNodes: Map[String, List[String]] =
+      collectionsAllLeafNodes.map { case (col, leaves) => col -> leaves.diff(effectiveOptional) }
     val moduleAggs = activityAggUtil.computeModuleActivityAgg(uc, courseId, ancestors, collectionsWithLeafNodes, contextOf, ctx)
 
     val allAggs: List[UserEnrolmentAgg] = courseAgg.toList ++ moduleAggs
@@ -240,14 +242,16 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
     courseAgg.foreach(a => nodeProgress(courseId) = (completedCountOf(a), leafNodes.diff(effectiveOptional)))
     moduleAggs.foreach(a => nodeProgress(a.activityAgg.activity_id) =
       (completedCountOf(a), collectionsWithLeafNodes.getOrElse(a.activityAgg.activity_id, Nil)))
+    // contentStatus records every leaf the learner completed, optional ones included; only progress excludes them
+    val allLeavesOf: Map[String, List[String]] = collectionsAllLeafNodes + (courseId -> leafNodes)
 
     // An LP root's progress/status is owned by LpProgressionEngine (course counts), not by the
     // leaf rollup. Writing both here and there let the leaf write consume the 0->2 transition that
     // guards the LP certificate, so the rollup only maintains contentStatus on an LP root.
     val isLpRoot = trackableSet.nonEmpty
     // Update user_enrolments status for every enrolled node in this tree (keyed off existing rows; root included)
-    val completedNow = writeAllNodeEnrolments(userId, courseId, batchId, enrolRows, nodeProgress.toMap, contentStatusMap,
-      storeContentStatus, isLpRoot, ctx)
+    val completedNow = writeAllNodeEnrolments(userId, courseId, batchId, enrolRows, nodeProgress.toMap, allLeavesOf,
+      contentStatusMap, storeContentStatus, isLpRoot, ctx)
 
     lpProgression.onAggregated(userId, courseId, batchId, completedNow, ctx)
   }
@@ -326,6 +330,7 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
   private def writeAllNodeEnrolments(userId: String, rootId: String, batchId: String,
                                      enrolRows: List[util.Map[String, AnyRef]],
                                      nodeProgress: Map[String, (Int, List[String])],
+                                     allLeavesOf: Map[String, List[String]],
                                      contentStatusMap: Map[String, ContentStatus], storeContentStatus: Boolean,
                                      isLpRoot: Boolean, ctx: RequestContext): Set[String] = {
     val completedNow = scala.collection.mutable.Set[String]()
@@ -346,7 +351,8 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
         // NoContext Content is resolve-on-read: no stored map (a content-level completion belongs to every course containing the leaf)
         val delta: util.Map[String, AnyRef] =
           if (storeContentStatus) ViewerAggregatorActor.contentStatusDelta(row.get("contentStatus"),
-            requiredLeaves.flatMap(l => contentStatusMap.get(l).map(cs => l -> Integer.valueOf(cs.status).asInstanceOf[AnyRef])).toMap)
+            allLeavesOf.getOrElse(nodeId, requiredLeaves)
+              .flatMap(l => contentStatusMap.get(l).map(cs => l -> Integer.valueOf(cs.status).asInstanceOf[AnyRef])).toMap)
           else new util.HashMap[String, AnyRef]()
         val scalarsChanged = !rootOwnedByLp && (status != currentStatus || completedCount != intOf(row.get("progress")) ||
           pct != intOf(Option(row.get("completionPercentage")).getOrElse(row.get("completionpercentage"))))
@@ -413,9 +419,11 @@ class ViewerAggregatorActor extends BaseEnrolmentActor {
                                  isLpRoot: Boolean, ctx: RequestContext): Unit = {
     if (isLpRoot) return
     try {
-      lpProgression.competencyService.frameworkOf(nodeId, ctx).foreach { fw =>
-        lpProgression.competencyService.onNodeCompleted(userId, fw, nodeId, nodeBatchId,
-          isRoot = false, System.currentTimeMillis(), ctx)
+      val competency = lpProgression.competencyService
+      competency.frameworkOf(nodeId, ctx).foreach { fw =>
+        competency.onNodeCompleted(userId, fw, nodeId, nodeBatchId, isRoot = false, System.currentTimeMillis(), ctx)
+        competency.onAssessed(userId, fw, nodeId, nodeBatchId,
+          competency.attemptedQuestionSets(userId, nodeId, nodeBatchId, ctx), ctx)
       }
     } catch {
       case ex: Exception =>

@@ -131,6 +131,11 @@ class ViewerSummaryActor extends BaseEnrolmentActor {
     s.put("issuedCertificates", firstNonNull(row.get("issuedCertificates"), row.get("issued_certificates"), new util.ArrayList[AnyRef]()))
     s.put("completedOn", firstNonNull(row.get("completedOn"), row.get("completedon")))
     s.put("progress", row.getOrDefault("progress", Integer.valueOf(0)))
+    // the stored percentage counts waived courses; leaves alone never reach 100% on a waived path
+    s.put("completionPercentage",
+      firstNonNull(row.get("completionPercentage"), row.get("completionpercentage"), Integer.valueOf(0)))
+    // the waived courses, so a client can tell a waived course from an unfinished one
+    s.put("optional_nodes", firstNonNull(row.get("optional_nodes"), row.get("optionalNodes"), new util.ArrayList[AnyRef]()))
     s.put("status", row.getOrDefault("status", Integer.valueOf(0)))
     s
   }

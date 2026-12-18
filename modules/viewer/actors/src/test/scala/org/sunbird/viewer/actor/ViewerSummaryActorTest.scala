@@ -62,6 +62,29 @@ class ViewerSummaryActorTest extends AnyFlatSpec with Matchers with MockFactory 
     res.get("contentStatus").asInstanceOf[util.Map[String, AnyRef]].get("ct1") shouldBe Integer.valueOf(2)
   }
 
+  it should "carry the stored completion percentage and the waived courses" in {
+    val ops = mock[CassandraOperation]
+    val rows = enrolmentRows
+    rows.get(0).put("completionPercentage", Integer.valueOf(66))
+    rows.get(0).put("optional_nodes", new util.HashSet[String](util.Arrays.asList("crsW")))
+    anyGetRecords(ops, rowsResp(rows))
+    val req = new Request; req.setOperation("summaryRead")
+    req.put("userId", "u1"); req.put("courseId", "c1"); req.put("batchId", "b1")
+    val res = callActor(req, ops).getResult
+    res.get("completionPercentage") shouldBe Integer.valueOf(66)
+    res.get("optional_nodes").asInstanceOf[util.Collection[String]].contains("crsW") shouldBe true
+  }
+
+  it should "default them when the row has neither" in {
+    val ops = mock[CassandraOperation]
+    anyGetRecords(ops, rowsResp(enrolmentRows))
+    val req = new Request; req.setOperation("summaryRead")
+    req.put("userId", "u1"); req.put("courseId", "c1"); req.put("batchId", "b1")
+    val res = callActor(req, ops).getResult
+    res.get("completionPercentage") shouldBe Integer.valueOf(0)
+    res.get("optional_nodes").asInstanceOf[util.Collection[String]].isEmpty shouldBe true
+  }
+
   "summaryList" should "wrap enrolments under summary[]" in {
     val ops = mock[CassandraOperation]
     anyGetRecords(ops, rowsResp(enrolmentRows))
