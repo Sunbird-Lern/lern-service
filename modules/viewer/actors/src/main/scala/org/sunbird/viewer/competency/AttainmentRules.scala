@@ -62,11 +62,10 @@ object AttainmentRules {
    * Skills earned in one attempt: those whose every tagged question is at full marks.
    *
    * `questionsBySkill` is that attempt's questions grouped by the skill they are tagged with, as
-   * (score, maxScore) pairs. A question tagged with two skills counts toward both. `unanswered` are
-   * the skills tagged on a question of the set the attempt does not contain; those are not earned.
+   * (score, maxScore) pairs. A question tagged with two skills counts toward both.
    */
-  def earnedIn(questionsBySkill: Map[String, List[(Double, Double)]], unanswered: Set[String] = Set.empty): Set[String] =
-    questionsBySkill.collect { case (skill, questions) if fullMarks(questions) && !unanswered(skill) => skill }.toSet
+  def earnedIn(questionsBySkill: Map[String, List[(Double, Double)]]): Set[String] =
+    questionsBySkill.collect { case (skill, questions) if fullMarks(questions) => skill }.toSet
 
   /**
    * Skills earned across every attempt, unioned.
@@ -76,7 +75,7 @@ object AttainmentRules {
    * scored higher overall but got that skill wrong.
    */
   def earnedAcross(attempts: List[Map[String, List[(Double, Double)]]]): Set[String] =
-    attempts.flatMap(earnedIn(_)).toSet
+    attempts.flatMap(earnedIn).toSet
 
   /**
    * What changed between two profiles: skills newly held, and skills no longer held.

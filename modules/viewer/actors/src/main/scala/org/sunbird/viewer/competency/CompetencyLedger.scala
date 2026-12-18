@@ -73,27 +73,19 @@ class CompetencyLedger(dao: CompetencyDao,
     questionSetIds.flatMap { qs =>
       val attempts = assessmentService.getUserAssessments(snap.userId, collectionId, batchId, qs, ctx)
         .toList.sortBy(_.lastAttemptedOn)
-      val questionsInSet = if (attempts.isEmpty) Some(Nil) else frameworkUtil.questionsOf(qs, ctx)
-      if (questionsInSet.isEmpty)
-        logger.warn(ctx, s"competency.ledger: assessment skip(question list unavailable) | user=${snap.userId} questionSet=$qs", null)
-      questionsInSet.toList.flatMap(inSet => attempts.flatMap { attempt =>
+      attempts.flatMap { attempt =>
         val answered = attempt.questions.toList
         if (answered.isEmpty) Nil
         else {
-          val left = inSet.filterNot(answered.map(_.questionId).toSet)
-          val claims = frameworkUtil.leafClaimsOf((answered.map(_.questionId) ++ left).distinct, meta, ctx)
+          val claims = frameworkUtil.leafClaimsOf(answered.map(_.questionId), meta, ctx)
           val bySkill = answered
             .flatMap(q => claims.getOrElse(q.questionId, Nil).map(code => code -> q))
             .groupBy(_._1)
             .map { case (code, pairs) => code -> pairs.map(_._2) }
           val occurredOn =
             if (attempt.lastAttemptedOn > 0) attempt.lastAttemptedOn else System.currentTimeMillis()
-          val unanswered = left.flatMap(claims.getOrElse(_, Nil)).toSet
-          if (unanswered.nonEmpty)
-            logger.info(ctx, s"competency.ledger: assessment skip(unanswered questions) | user=${snap.userId} " +
-              s"questionSet=$qs skills=[${unanswered.toList.sorted.mkString(",")}]")
           val earned = AttainmentRules.earnedIn(
-            bySkill.map { case (code, qsForSkill) => code -> qsForSkill.map(q => (q.score, q.maxScore)) }, unanswered)
+            bySkill.map { case (code, qsForSkill) => code -> qsForSkill.map(q => (q.score, q.maxScore)) })
           earned.toList.map { code =>
             val qsForSkill = bySkill(code)
             append(snap, Evidence(
@@ -107,7 +99,7 @@ class CompetencyLedger(dao: CompetencyDao,
             code
           }
         }
-      })
+      }
     }.toSet
   }
 

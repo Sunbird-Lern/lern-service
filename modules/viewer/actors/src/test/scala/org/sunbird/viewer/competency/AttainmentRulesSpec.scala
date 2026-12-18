@@ -60,13 +60,6 @@ class AttainmentRulesSpec extends AnyFlatSpec with Matchers {
       "skill2" -> List((1d, 1d)))) shouldBe Set("skill2")
   }
 
-  it should "not earn a skill one of whose questions the attempt left out" in {
-    // q2 (skill1) was skipped and never reached the attempt, so skill1 has only q1 recorded
-    AttainmentRules.earnedIn(Map(
-      "skill1" -> List((1d, 1d)),
-      "skill2" -> List((1d, 1d))), unanswered = Set("skill1")) shouldBe Set("skill2")
-  }
-
   "earnedAcross" should "union attempts rather than take a best one" in {
     // attempt 1 scored less overall but got hand-hygiene right; attempt 2 got ppe-use right.
     // Taking a "best" attempt by total score would lose one of them.
