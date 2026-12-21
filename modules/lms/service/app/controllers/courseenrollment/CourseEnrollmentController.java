@@ -226,6 +226,22 @@ public class CourseEnrollmentController extends BaseController {
                 httpRequest);
     }
 
+    // service-to-service (viewer LP auto-enrol, distributed mode): userId from the body, tagged "system" like the monolith dispatcher
+    public CompletionStage<Result> privateEnrollCourse(Http.Request httpRequest) {
+        return handleRequest(courseEnrolmentActor, "enrol",
+                httpRequest.body().asJson(),
+                (request) -> {
+                    Request req = (Request) request;
+                    String courseId = req.getRequest().containsKey(JsonKey.COURSE_ID) ? JsonKey.COURSE_ID : JsonKey.COLLECTION_ID;
+                    req.getRequest().put(JsonKey.COURSE_ID, req.getRequest().get(courseId));
+                    validator.validateEnrollCourse(req);
+                    req.getContext().put(JsonKey.REQUEST_ID, "system");
+                    return null;
+                },
+                getAllRequestHeaders(httpRequest),
+                httpRequest);
+    }
+
     public CompletionStage<Result> adminUnenrollCourse(Http.Request httpRequest) {
         return handleRequest(
                 courseEnrolmentActor, "unenrol",

@@ -10,6 +10,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.sunbird.cassandra.CassandraOperation
 import org.sunbird.common.PropertiesCache
+import org.sunbird.exception.ProjectCommonException
+import org.sunbird.viewer.engine.LpCourseGate
 import org.sunbird.request.{Request, RequestContext}
 import org.sunbird.response.Response
 
@@ -99,7 +101,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
         .returns(new Response()).once()
       stubEnrolmentRead(ops, emptyRows)
       val result = callActor(viewRequest("viewStart"),
-        Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+        Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
       result should not be null
     }
   }
@@ -113,7 +115,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
         .returns(emptyRows)
       val req = new Request; req.setOperation("viewRead")
       req.put("userId", "u1"); req.put("courseId", "c1"); req.put("batchId", "b1")
-      val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
       result should not be null
     }
   }
@@ -127,7 +129,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
         .returns(emptyRows)
       val req = new Request; req.setOperation("assessmentRead")
       req.put("userId", "u1"); req.put("courseId", "c1"); req.put("batchId", "b1"); req.put("contentId", "ct1")
-      val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
       result should not be null
     }
   }
@@ -140,7 +142,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .expects(*, *, *, *).returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewStart"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -152,7 +154,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     // no upsertRecord expectation -> a call would fail the strict mock
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewStart"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -169,7 +171,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val req = viewRequest("viewStart"); req.put("progress", Integer.valueOf(50)) // lower than existing 80
-    val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+    val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -185,7 +187,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     stubEnrolmentRead(ops, emptyRows)
     val req = new Request; req.setOperation("viewStart")
     req.put("userId", "u1"); req.put("courseId", "c1"); req.put("contentId", "ct1")
-    val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+    val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -201,7 +203,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     stubEnrolmentRead(ops, emptyRows)
     val req = new Request; req.setOperation("viewStart")
     req.put("userId", "u1"); req.put("contentId", "ct1")
-    val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+    val result = callActor(req, Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -214,8 +216,32 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .expects(*, *, *, *).returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewUpdate"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
+  }
+
+  it should "not rewrite status on an in-progress row (a concurrent viewEnd's 2 must survive)" in {
+    val ops = mock[CassandraOperation]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]](); rows.add(uccRow(1))
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(rowsWith(rows))
+    (ops.upsertRecord(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(where { (_: String, _: String, row: util.Map[String, AnyRef], _: RequestContext) => !row.containsKey("status") })
+      .returns(new Response()).once()
+    stubEnrolmentRead(ops, emptyRows)
+    callActor(viewRequest("viewUpdate"), Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
+  }
+
+  it should "move a not-started row to status 1" in {
+    val ops = mock[CassandraOperation]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]](); rows.add(uccRow(0))
+    (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
+      .expects(*, *, *, *, *).returns(rowsWith(rows))
+    (ops.upsertRecord(_: String, _: String, _: util.Map[String, AnyRef], _: RequestContext))
+      .expects(where { (_: String, _: String, row: util.Map[String, AnyRef], _: RequestContext) => row.get("status") == Integer.valueOf(1) })
+      .returns(new Response()).once()
+    stubEnrolmentRead(ops, emptyRows)
+    callActor(viewRequest("viewUpdate"), Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
   }
 
   "viewEnd" should "write status=2 and trigger the aggregation" in {
@@ -227,7 +253,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .expects(*, *, *, *).returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewEnd"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -241,7 +267,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     stubEnrolmentRead(ops, emptyRows) // no enrolment
     // no updateRecordV2 expectation -> a stamp write would fail the strict mock (phantom-row guard)
     val result = callActor(viewRequest("viewEnd"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -256,7 +282,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     stubEnrolmentRead(ops, rowsWith(rows)) // enrolment present
     expectEnrolmentStamp(ops)
     val result = callActor(viewRequest("viewEnd"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result should not be null
   }
 
@@ -276,7 +302,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     (ops.getRecords(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
       .expects(*, *, *, *, *).returns(rowsWith(rows))
     val result = callActor(viewRequest("viewRead"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     val res = result.getResult
     res.get("type") shouldBe "content"
     res.get("userId") shouldBe "u1"
@@ -318,7 +344,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
     (ops.getRecordsByProperties(_: String, _: String, _: util.Map[String, AnyRef], _: util.List[String], _: RequestContext))
       .expects(*, *, *, *, *).returns(rowsWith(attempts))
     val result = callActor(viewRequest("assessmentRead"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     val res = result.getResult
     res.get("userId") shouldBe "u1"
     res.get("collectionId") shouldBe "c1"
@@ -342,7 +368,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .expects(*, *, *, *).returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewStart"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result.getResult.get("ct1") shouldBe "Progress started"
   }
 
@@ -355,7 +381,7 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .expects(*, *, *, *).returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewUpdate"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result.getResult.get("ct1") shouldBe "Progress Updated"
   }
 
@@ -367,7 +393,33 @@ class ViewConsumptionActorTest extends AnyFlatSpec with Matchers with MockFactor
       .expects(*, *, *, *).returns(new Response()).once()
     stubEnrolmentRead(ops, emptyRows)
     val result = callActor(viewRequest("viewEnd"),
-      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops)))
+      Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(LpCourseGate.Open)))
     result.getResult.get("ct1") shouldBe "Progress ended"
+  }
+
+  private def lockedGate(course: String): LpCourseGate = new LpCourseGate(null, (_, _, _, _) => false, (_, _, _) => true) {
+    override def lockedCourse(userId: String, collectionId: String, contextId: String, contentId: String,
+                              ctx: RequestContext): Option[String] = Some(course)
+  }
+
+  "viewStart" should "refuse content in a Learning Path course that is not open yet, writing nothing" in {
+    withMode("strict", "content") {
+      val ops = mock[CassandraOperation] // any read or write fails the mock
+      val probe = new TestKit(system)
+      val ref = system.actorOf(Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(lockedGate("crsB"))))
+      ref.tell(viewRequest("viewStart"), probe.testActor)
+      probe.expectMsgType[ProjectCommonException](FiniteDuration.apply(15, TimeUnit.SECONDS))
+        .getMessage should include("crsB")
+    }
+  }
+
+  "assessment submit" should "refuse content in a Learning Path course that is not open yet" in {
+    withMode("strict", "content") {
+      val ops = mock[CassandraOperation]
+      val probe = new TestKit(system)
+      val ref = system.actorOf(Props(new ViewConsumptionActor(replyingAggregator).setCassandraOperation(ops).setLpGate(lockedGate("crsB"))))
+      ref.tell(viewRequest("viewAssess"), probe.testActor)
+      probe.expectMsgType[ProjectCommonException](FiniteDuration.apply(15, TimeUnit.SECONDS))
+    }
   }
 }

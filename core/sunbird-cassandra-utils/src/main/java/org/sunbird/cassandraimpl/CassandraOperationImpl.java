@@ -91,6 +91,9 @@ public abstract class CassandraOperationImpl implements CassandraOperation {
    * Helper method to log debug messages with SLF4J-style placeholders.
    */
   protected void logDebug(RequestContext context, String message, Object... args) {
+    if (!logger.isDebugEnabledFor(context)) {
+      return;
+    }
     String formattedMessage = formatLogMessage(message, args);
     logger.debug(context, formattedMessage);
   }
@@ -99,6 +102,9 @@ public abstract class CassandraOperationImpl implements CassandraOperation {
    * Helper method to log info messages with SLF4J-style placeholders.
    */
   protected void logInfo(RequestContext context, String message, Object... args) {
+    if (!logger.isInfoEnabled()) {
+      return;
+    }
     String formattedMessage = formatLogMessage(message, args);
     logger.info(context, formattedMessage);
   }
@@ -3158,8 +3164,7 @@ public abstract class CassandraOperationImpl implements CassandraOperation {
       connectionManager.getSession(keyspace).execute(updateQuery);
       response.put(Constants.RESPONSE, Constants.SUCCESS);
 
-      // Log successful update at INFO level
-      logInfo(
+      logDebug(
           requestContext, formatLogMessage("Successfully updated record V2 - keyspace: {}, table: {}, whereFields: {}, updateFields: {}",
           keyspace,
           table,
@@ -3209,6 +3214,38 @@ public abstract class CassandraOperationImpl implements CassandraOperation {
     return response;
   }
 
+
+  @Override
+  public boolean updateRecordIf(
+      String keyspace,
+      String table,
+      Map<String, Object> primaryKey,
+      Map<String, Object> setValues,
+      Map<String, Map<String, Object>> mapAppends,
+      Map<String, Object> ifNotEquals,
+      RequestContext requestContext) {
+    long startTime = System.currentTimeMillis();
+    Statement statement = null;
+    try {
+      statement =
+          CassandraUtil.createConditionalUpdateQuery(
+              keyspace, table, primaryKey, setValues, mapAppends, ifNotEquals);
+      return connectionManager.getSession(keyspace).execute(statement).wasApplied();
+    } catch (Exception e) {
+      logError(
+          requestContext, "Conditional update failed - keyspace: {}, table: {}, error: {}",
+          keyspace,
+          table,
+          e.getMessage(),
+          e);
+      throw new ProjectCommonException(
+          ResponseCode.SERVER_ERROR.getErrorCode(),
+          ResponseCode.SERVER_ERROR.getErrorMessage(),
+          ResponseCode.SERVER_ERROR.getResponseCode());
+    } finally {
+      logQueryElapseTime("updateRecordIf", startTime);
+    }
+  }
 
   /**
    * Performs a LOGGED batch insert with atomicity guarantees across partitions.

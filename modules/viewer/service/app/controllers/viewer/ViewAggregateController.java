@@ -5,6 +5,7 @@ import org.apache.pekko.actor.ActorRef;
 import org.sunbird.exception.ProjectCommonException;
 import org.sunbird.keys.JsonKey;
 import org.sunbird.request.Request;
+import org.sunbird.response.Response;
 import org.sunbird.response.ResponseCode;
 import play.mvc.Http;
 import play.mvc.Result;
@@ -32,6 +33,29 @@ public class ViewAggregateController extends BaseController {
             request.getRequest().put(JsonKey.USER_ID, userId);
             validate(request);
             return actorResponseHandler(viewerAggregatorActor, request, timeout, null, httpRequest);
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(createCommonExceptionResponse(e, httpRequest));
+        }
+    }
+
+    // service-to-service (lern enrolment, distributed mode): the learner comes from the body; /private is not routed by the gateway
+    public CompletionStage<Result> privateAgg(Http.Request httpRequest) {
+        return privateCall("aggregate", httpRequest);
+    }
+
+    public CompletionStage<Result> privateEnrolHook(Http.Request httpRequest) {
+        return privateCall("enrolHook", httpRequest);
+    }
+
+    // accepted at once: the caller is the enrolment actor, and the rollup may enrol back into it, so it must not wait
+    private CompletionStage<Result> privateCall(String operation, Http.Request httpRequest) {
+        try {
+            Request request = createAndInitRequest(operation, httpRequest.body().asJson(), httpRequest);
+            validate(request);
+            viewerAggregatorActor.tell(request, ActorRef.noSender());
+            Response accepted = new Response();
+            accepted.put("status", "ACCEPTED");
+            return CompletableFuture.completedFuture(createCommonResponse(accepted, null, httpRequest));
         } catch (Exception e) {
             return CompletableFuture.completedFuture(createCommonExceptionResponse(e, httpRequest));
         }

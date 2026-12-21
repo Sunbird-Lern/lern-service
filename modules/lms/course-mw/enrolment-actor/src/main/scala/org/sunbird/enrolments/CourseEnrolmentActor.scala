@@ -99,20 +99,49 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
         viewerEnrolHook(userId, courseId, batchId, request.getRequestContext)
         generateTelemetryAudit(userId, courseId, batchId, data, "enrol", JsonKey.CREATE, request.getContext)
         notifyUser(userId, batchData, JsonKey.ADD)
+        fireLpBootstrap(userId, courseId, batchId, request)
     }
 
-    // fire the viewer enrol hook (copy carry-forward / noContext recompute) after the enrol response; best-effort, non-blocking.
-    // Monolith transport (in-JVM actor); strict mode & viewer-disabled are no-ops. Distributed transport is a follow-up.
+    private def fireLpBootstrap(userId: String, courseId: String, batchId: String, request: Request): Unit = {
+        val requestId = Option(request.getContext.get(JsonKey.REQUEST_ID)).map(_.toString).getOrElse("")
+        if ("system".equals(requestId)) return
+        if (!java.lang.Boolean.parseBoolean(ProjectUtil.getConfigValue("viewer_enabled"))) return
+        try {
+            // runs after the enrol reply, so a failed read must stay inside this try
+            if (!HierarchyTrackableUtil.hasNestedTrackables(courseId, request.getRequestContext)) return
+            if (!"distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))) {
+                val agg = new Request(); agg.setRequestContext(request.getRequestContext); agg.setOperation("aggregate")
+                agg.put(JsonKey.USER_ID, userId); agg.put("courseId", courseId); agg.put("batchId", batchId)
+                context.actorSelection("/user/viewer-aggregator-actor").tell(agg, ActorRef.noSender)
+            } else postToViewer("/private/v1/view/agg", userId, courseId, batchId, request.getRequestContext)
+            logger.info(request.getRequestContext, s"enrol: LP bootstrap fired | user=$userId course=$courseId batch=$batchId")
+        } catch { case ex: Exception => logger.error(request.getRequestContext, s"enrol: LP bootstrap failed: ${ex.getMessage}", ex) }
+    }
+
+    // fire the viewer enrol hook (copy carry-forward / noContext recompute) after the enrol response; best-effort.
+    // Monolith: in-JVM actor; distributed: the viewer service's private route. strict mode & viewer-disabled are no-ops.
     private def viewerEnrolHook(userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
         try {
             val mode = Option(ProjectUtil.getConfigValue("viewer_context_mode")).map(_.trim).getOrElse("strict")
             val enabled = "true".equalsIgnoreCase(ProjectUtil.getConfigValue("viewer_enabled"))
-            val monolith = !"distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))
-            if (!enabled || monolith == false || mode.isEmpty || mode == "strict") return
-            val body = new java.util.HashMap[String, AnyRef]() {{ put(JsonKey.USER_ID, userId); put("courseId", courseId); put("batchId", batchId) }}
-            val req = new Request(); req.setRequestContext(ctx); req.setOperation("enrolHook"); req.setRequest(body)
-            context.actorSelection("/user/viewer-aggregator-actor").tell(req, self)
+            if (!enabled || mode.isEmpty || mode == "strict") return
+            if ("distributed".equalsIgnoreCase(ProjectUtil.getConfigValue("deployment_mode"))) {
+                postToViewer("/private/v1/view/enrol-hook", userId, courseId, batchId, ctx)
+            } else {
+                val body = new java.util.HashMap[String, AnyRef]() {{ put(JsonKey.USER_ID, userId); put("courseId", courseId); put("batchId", batchId) }}
+                val req = new Request(); req.setRequestContext(ctx); req.setOperation("enrolHook"); req.setRequest(body)
+                context.actorSelection("/user/viewer-aggregator-actor").tell(req, self)
+            }
         } catch { case e: Throwable => logger.info(ctx, s"enrol: viewer hook skipped: ${e.getMessage}") }
+    }
+
+    private lazy val viewerCall = ServiceCall(context.system)
+
+    // distributed mode: the viewer service's private routes take the learner from the body (no user token to carry).
+    // Fired off this actor's thread: the viewer may enrol back into this same pool while it handles the call.
+    protected def postToViewer(path: String, userId: String, courseId: String, batchId: String, ctx: RequestContext): Unit = {
+        val base = Option(ProjectUtil.getConfigValue("viewer_service_base_url")).filter(StringUtils.isNotBlank).getOrElse("http://viewer-service:9000")
+        viewerCall.fire(base + path, ServiceCall.learnerBody(userId, courseId, batchId), s"enrol: viewer call $path", ctx)
     }
 
     def unEnroll(request:Request): Unit = {
@@ -308,25 +337,16 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
         enrolments.map(enrolment => {
             val leafNodesCount: Int = enrolment.getOrDefault("leafNodesCount", 0.asInstanceOf[AnyRef]).asInstanceOf[Int]
             val progress: Int = enrolment.getOrDefault("progress", 0.asInstanceOf[AnyRef]).asInstanceOf[Int]
-            enrolment.put("status", getCompletionStatus(progress, leafNodesCount).asInstanceOf[AnyRef])
-            enrolment.put("completionPercentage", getCompletionPerc(progress, leafNodesCount).asInstanceOf[AnyRef])
+            CourseEnrolmentActor.fillProgressData(enrolment, progress, leafNodesCount)
         })
         enrolments
     }
 
-    def getCompletionStatus(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
-        case 0 => 0
-        case it if 1 until leafNodesCount contains it => 1
-        case `leafNodesCount` => 2
-        case _ => 2
-    }
+    def getCompletionStatus(completedCount: Int, leafNodesCount: Int): Int =
+        CourseEnrolmentActor.completionStatus(completedCount, leafNodesCount)
 
-    def getCompletionPerc(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
-        case 0 => 0
-        case it if 1 until leafNodesCount contains it => (completedCount * 100) / leafNodesCount
-        case `leafNodesCount` => 100
-        case _ => 100
-    }
+    def getCompletionPerc(completedCount: Int, leafNodesCount: Int): Int =
+        CourseEnrolmentActor.completionPerc(completedCount, leafNodesCount)
 
     def getCacheKey(userId: String) = s"$userId:user-enrolments"
 
@@ -383,4 +403,30 @@ class CourseEnrolmentActor @Inject()(@Named("course-batch-notification-actor") c
     }
 }
 
+object CourseEnrolmentActor {
 
+    def completionStatus(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
+        case 0 => 0
+        case it if 1 until leafNodesCount contains it => 1
+        case `leafNodesCount` => 2
+        case _ => 2
+    }
+
+    def completionPerc(completedCount: Int, leafNodesCount: Int): Int = completedCount match {
+        case 0 => 0
+        case it if 1 until leafNodesCount contains it => (completedCount * 100) / leafNodesCount
+        case `leafNodesCount` => 100
+        case _ => 100
+    }
+
+    private def hasNumber(enrolment: java.util.Map[String, AnyRef], key: String): Boolean =
+        Seq(enrolment.get(key), enrolment.get(key.toLowerCase)).exists(_.isInstanceOf[Number])
+
+    // stored figures win: an LP root's progress counts courses, not the leaves leafNodesCount counts
+    def fillProgressData(enrolment: java.util.Map[String, AnyRef], progress: Int, leafNodesCount: Int): Unit = {
+        if (!hasNumber(enrolment, "status"))
+            enrolment.put("status", Integer.valueOf(completionStatus(progress, leafNodesCount)))
+        if (!hasNumber(enrolment, "completionPercentage"))
+            enrolment.put("completionPercentage", Integer.valueOf(completionPerc(progress, leafNodesCount)))
+    }
+}

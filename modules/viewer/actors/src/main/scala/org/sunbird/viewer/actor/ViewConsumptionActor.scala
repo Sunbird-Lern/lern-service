@@ -15,8 +15,11 @@ import org.sunbird.keys.JsonKey
 import org.sunbird.learner.util.Util
 import org.sunbird.request.{Request, RequestContext}
 import org.sunbird.response.{Response, ResponseCode}
+import org.sunbird.viewer.engine.LpCourseGate
 
 import java.util
+import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
+import scala.concurrent.duration.FiniteDuration
 import javax.inject.{Inject, Named}
 import scala.collection.JavaConverters._
 
@@ -30,6 +33,21 @@ class ViewConsumptionActor @Inject() (
   private val consumptionDBInfo = Util.dbInfoMap.get(JsonKey.LEARNER_CONTENT_DB)
   private val CONSUMPTION_TABLE = "user_content_consumption"
   private val enrolmentDBInfo = Util.dbInfoMap.get(JsonKey.LEARNER_COURSE_DB)
+  private var lpGate: LpCourseGate = _
+
+  private def gate: LpCourseGate = { if (lpGate == null) lpGate = LpCourseGate(cassandraOperation); lpGate }
+
+  // LPs run in strict mode only; content in an LP course the path has not opened yet is refused
+  private def requireOpenLpCourse(key: util.HashMap[String, AnyRef], ctx: RequestContext): Unit =
+    if (ViewerMode.mode() == "strict")
+      gate.lockedCourse(keyOf(key, "userid"), keyOf(key, "collectionid"), keyOf(key, "contextid"), keyOf(key, "contentid"), ctx)
+        .foreach { course =>
+          logger.info(ctx, s"view: refused(LP course not open) | user=${key.get("userid")} lp=${key.get("collectionid")} course=$course content=${key.get("contentid")}")
+          ProjectCommonException.throwClientErrorException(ResponseCode.invalidRequestData,
+            s"Content belongs to course $course of this Learning Path, which is not open yet")
+        }
+
+  private def keyOf(key: util.HashMap[String, AnyRef], k: String): String = Option(key.get(k)).map(_.toString).orNull
   // assessment scoring reuses the assessment-aggregator services in-process (same math + persistence as the legacy job);
   // assessmentCassandra shares the injected CassandraOperation so setCassandraOperation() controls it in tests too
   private lazy val assessmentService = new AssessmentService(new ContentService())
@@ -41,7 +59,7 @@ class ViewConsumptionActor @Inject() (
       put("userid", key.get("userid")); put("courseid", key.get("collectionid")); put("batchid", key.get("contextid"))
     }}
     // only stamp an EXISTING enrolment — a plain UPDATE would fabricate a phantom row for an unenrolled view
-    val existing = cassandraOperation.getRecordByIdentifier(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, selectMap, null, ctx)
+    val existing = cassandraOperation.getRecordByIdentifier(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, selectMap, ViewConsumptionActor.EnrolmentExistsColumns, ctx)
       .getResult.getOrDefault(JsonKey.RESPONSE, new util.ArrayList[util.Map[String, AnyRef]]).asInstanceOf[util.List[util.Map[String, AnyRef]]]
     if (existing.isEmpty) { logger.info(ctx, s"view: access skip(no-enrolment) | user=${key.get("userid")} course=${key.get("collectionid")} batch=${key.get("contextid")}"); return }
     val updateMap = new util.HashMap[String, AnyRef]() {{
@@ -49,7 +67,8 @@ class ViewConsumptionActor @Inject() (
       put("lastreadcontentid", key.get("contentid"))
       put("lastreadcontentstatus", Integer.valueOf(status))
     }}
-    cassandraOperation.updateRecordV2(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, selectMap, updateMap, true, ctx)
+    // existence was checked above; ifExists=true is not implemented by updateRecordV2 and only logged a WARN per call
+    cassandraOperation.updateRecordV2(enrolmentDBInfo.getKeySpace, enrolmentDBInfo.getTableName, selectMap, updateMap, false, ctx)
     logger.info(ctx, s"view: access stamped | user=${key.get("userid")} course=${key.get("collectionid")} content=${key.get("contentid")} status=$status")
   }
 
@@ -70,6 +89,7 @@ class ViewConsumptionActor @Inject() (
   private def viewAssess(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val userId = key.get("userid").asInstanceOf[String]
     val collectionId = key.get("collectionid").asInstanceOf[String]
     val contextId = key.get("contextid").asInstanceOf[String]
@@ -238,6 +258,7 @@ class ViewConsumptionActor @Inject() (
   private def viewStart(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val existing = readRow(key, ctx)
     if (existing == null) {
       val row = new util.HashMap[String, AnyRef](key)
@@ -263,11 +284,12 @@ class ViewConsumptionActor @Inject() (
   private def viewUpdate(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val existing = readRow(key, ctx)
     if (existing != null && statusOf(existing) < 2) {
       val row = new util.HashMap[String, AnyRef](key)
-      // status is monotonic; an update never downgrades and never completes (that's viewEnd)
-      row.put("status", Integer.valueOf(math.max(1, statusOf(existing))))
+      // status only goes 0 -> 1 here; rewriting an existing 1 could overwrite a concurrent viewEnd's 2
+      if (statusOf(existing) == 0) row.put("status", Integer.valueOf(1))
       Option(request.get("progressDetails")).foreach(pd => row.put("progressdetails", mapper.writeValueAsString(pd)))
       row.put("last_access_time", ProjectUtil.getTimeStamp)
       row.put("last_updated_time", ProjectUtil.getTimeStamp)
@@ -281,6 +303,7 @@ class ViewConsumptionActor @Inject() (
   private def viewEnd(request: Request): Unit = {
     val ctx = request.getRequestContext
     val key = viewKey(request)
+    requireOpenLpCourse(key, ctx)
     val existing = readRow(key, ctx)
     val row = new util.HashMap[String, AnyRef](key)
     row.put("status", Integer.valueOf(2))
@@ -308,8 +331,22 @@ class ViewConsumptionActor @Inject() (
     aggRequest.put("courseId", key.get("collectionid"))
     aggRequest.put("batchId", key.get("contextid"))
     aggRequest.put("contentId", key.get("contentid")) // the leaf; NoContext fan-out needs it (keys are collapsed)
-    logger.info(ctx, s"view: rollup triggered | user=${key.get("userid")} course=${key.get("collectionid")} batch=${key.get("contextid")}")
-    viewerAggregatorActor.tell(aggRequest, ActorRef.noSender)
+    val debounceMs = ViewConsumptionActor.aggregationDebounceMs
+    if (debounceMs <= 0) {
+      logger.info(ctx, s"view: rollup triggered | user=${key.get("userid")} course=${key.get("collectionid")} batch=${key.get("contextid")}")
+      viewerAggregatorActor.tell(aggRequest, ActorRef.noSender)
+    } else {
+      // Coalesce: one rollup per (user, course, batch, content) per window. The rollup re-reads all consumption
+      // rows when it runs, so the later updates in the window are included; later triggers are dropped.
+      val pendingKey = s"${key.get("userid")}|${key.get("collectionid")}|${key.get("contextid")}|${key.get("contentid")}"
+      if (ViewConsumptionActor.pendingAggregations.putIfAbsent(pendingKey, java.lang.Boolean.TRUE) == null) {
+        logger.info(ctx, s"view: rollup scheduled in ${debounceMs}ms | user=${key.get("userid")} course=${key.get("collectionid")} batch=${key.get("contextid")}")
+        getContext().getSystem().scheduler.scheduleOnce(FiniteDuration(debounceMs, TimeUnit.MILLISECONDS)) {
+          ViewConsumptionActor.pendingAggregations.remove(pendingKey)
+          viewerAggregatorActor.tell(aggRequest, ActorRef.noSender)
+        }(getContext().getDispatcher())
+      }
+    }
   }
 
   // ucc primary key; (collectionid, contextid) come from the mode resolver (strict = the old cascade). contentid is always the content.
@@ -398,4 +435,20 @@ class ViewConsumptionActor @Inject() (
     cassandraOperation = ops
     this
   }
+
+  def setLpGate(g: LpCourseGate): ViewConsumptionActor = {
+    lpGate = g
+    this
+  }
+}
+
+object ViewConsumptionActor {
+  // existence check for touchEnrolmentAccess: one non-key column instead of the full enrolment row
+  private[actor] val EnrolmentExistsColumns: java.util.List[String] = java.util.Arrays.asList("active")
+  // viewer_aggregation_debounce_ms: 0 (default) = rollup on every update, as before; > 0 = at most one rollup
+  // per (user, course, batch, content) per window, per JVM
+  private[actor] lazy val aggregationDebounceMs: Long =
+    Option(org.sunbird.common.ProjectUtil.getConfigValue("viewer_aggregation_debounce_ms"))
+      .map(_.trim).filter(v => v.nonEmpty && v.forall(_.isDigit)).map(_.toLong).getOrElse(0L)
+  private[actor] val pendingAggregations = new ConcurrentHashMap[String, java.lang.Boolean]()
 }
